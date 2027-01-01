@@ -900,6 +900,9 @@ const EXPLAIN: Record<string, { title: string; body: string }> = {
   E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
   E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
   E160: { title: "The LLVM backend does not support this feature yet.", body: "Fix: build with the C backend (`--target c`) or use `--emit c`." },
+  E170: { title: "This file pins an edition that this compiler does not support.", body: "Example: `edition 0.2`.\nFix: use a compiler that supports that edition, or change the directive to a supported edition." },
+  E171: { title: "The `edition` directive has no version number.", body: "Example: `edition 0.1` at the top of the file." },
+  W010: { title: "The string form of `fail` is deprecated in edition 0.2.", body: "Fix: add `fails Name` to the function header and write `fail Name`, or pin `edition 0.1`." },
   W001: { title: "A local variable is never used.", body: "Reported by `noctis lint`.\nFix: remove the variable, or use it. Names that start with `_` are ignored." },
 };
 

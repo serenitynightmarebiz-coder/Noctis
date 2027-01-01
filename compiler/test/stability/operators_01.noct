@@ -1,0 +1,13 @@
+edition 0.1
+
+struct Vec {
+    x: i64
+    operator + (other: Vec) -> Vec { return Vec { x: self.x + other.x } }
+}
+
+main {
+    let a = Vec { x: 1 }
+    let b = Vec { x: 1 }
+    let c = a + b
+    print(c.x, c.x + c.x)
+}

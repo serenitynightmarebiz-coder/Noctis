@@ -153,7 +153,7 @@ function tokenize(source, file) {
   tokens.push({ kind: "eof", value: "", line, col, endCol: col });
   return { tokens, diagnostics };
 }
-var RESERVED_TOP = /* @__PURE__ */ new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum", "settings", "arena"]);
+var RESERVED_TOP = /* @__PURE__ */ new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum", "settings", "arena", "edition"]);
 var Parser = class {
   constructor(tokens, file) {
     this.tokens = tokens;
@@ -212,6 +212,15 @@ var Parser = class {
   }
   parseTop() {
     const t = this.peek();
+    if (this.eat("edition")) {
+      const v = this.peek();
+      if (v.kind !== "num" && v.kind !== "str" && v.kind !== "id" && v.kind !== "float") {
+        this.err("E171", "`edition` needs a version number.", v, "Write `edition 0.1` at the top of the file.");
+        return null;
+      }
+      this.next();
+      return { kind: "edition", value: v.value, loc: this.loc(t) };
+    }
     if (this.eat("import")) {
       const s = this.peek();
       if (s.kind !== "str") {
@@ -858,7 +867,15 @@ function parse(source, file) {
   return { program, diagnostics: [...diagnostics, ...p.diagnostics] };
 }
 
+// compiler/src/brand.ts
+var LANGUAGE = "Noctis";
+var VERSION = "0.1.0";
+var EDITION = "2027";
+var FILE_EXT = ".noct";
+var CLI_NAME = "noctis";
+
 // compiler/src/sema.ts
+var SUPPORTED_EDITIONS = ["0.1", "0.2"];
 var UNKNOWN = "?";
 var BINARY_OPS = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
 var DUMMY_LOC = { line: 0, col: 0, endCol: 0 };
@@ -937,6 +954,7 @@ function typeName(t) {
   return t === UNKNOWN ? "unknown" : t;
 }
 var Sema = class {
+  edition = "0.2";
   skipPropHasGetCheck = false;
   diags = [];
   funcs = /* @__PURE__ */ new Map();
@@ -978,6 +996,14 @@ var Sema = class {
   readSettings(program) {
     let seen = false;
     for (const d of program.decls) {
+      if (d.kind === "edition") {
+        if (!SUPPORTED_EDITIONS.includes(d.value)) {
+          this.regError("E170", `This file pins Noctis edition \`${d.value}\`, which this compiler (${VERSION}) does not support. Supported editions: ${SUPPORTED_EDITIONS.join(", ")}.`, d.loc, `Use a compiler that supports edition ${d.value}, or change the directive to a supported edition.`);
+        } else {
+          this.edition = d.value;
+        }
+        continue;
+      }
       if (d.kind !== "settings") continue;
       if (d.group !== "gc") {
         this.regError("E130", `Noctis has no settings group named \`${d.group}\`.`, d.loc, "Use `settings gc { ... }`.");
@@ -1693,6 +1719,9 @@ var Sema = class {
       case "continue":
         return;
       case "fail": {
+        if (this.edition !== "0.1" && s.value && s.value.kind === "str") {
+          this.error("W010", "The string form of `fail` is deprecated in edition 0.2.", s.loc, "Use a named failure: add `fails Name` to the header and write `fail Name`.", "type", "warning");
+        }
         if (s.value) {
           if (s.value.kind === "ident") {
             this.exprTy.set(s.value, "str");
@@ -5672,13 +5701,6 @@ var WasmGen = class {
 function generateWasm(program, sema, opts = {}) {
   return new WasmGen(program, sema, opts).run();
 }
-
-// compiler/src/brand.ts
-var LANGUAGE = "Noctis";
-var VERSION = "0.1.0";
-var EDITION = "2027";
-var FILE_EXT = ".noct";
-var CLI_NAME = "noctis";
 
 // compiler/src/ir.ts
 function memoryModeOf(sema) {

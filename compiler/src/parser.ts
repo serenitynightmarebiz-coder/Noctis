@@ -130,7 +130,7 @@ export function tokenize(source: string, file?: string): { tokens: Token[]; diag
   return { tokens, diagnostics };
 }
 
-const RESERVED_TOP = new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum", "settings", "arena"]);
+const RESERVED_TOP = new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum", "settings", "arena", "edition"]);
 
 class Parser {
   private p = 0;
@@ -172,6 +172,15 @@ class Parser {
 
   private parseTop(): TopDecl | null {
     const t = this.peek();
+    if (this.eat("edition")) {
+      const v = this.peek();
+      if (v.kind !== "num" && v.kind !== "str" && v.kind !== "id" && (v.kind as string) !== "float") {
+        this.err("E171", "`edition` needs a version number.", v, "Write `edition 0.1` at the top of the file.");
+        return null;
+      }
+      this.next();
+      return { kind: "edition", value: v.value, loc: this.loc(t) };
+    }
     if (this.eat("import")) {
       const s = this.peek();
       if (s.kind !== "str") { this.err("E002", "`import` needs a file path in quotes.", s, 'Write `import "other.noct"`.'); return null; }

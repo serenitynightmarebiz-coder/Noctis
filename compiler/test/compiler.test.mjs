@@ -536,3 +536,28 @@ test("operator and property signature errors", () => {
     assert.ok(diags.some((d) => d.code === "E150"), `expected E150 for source:\n${src}\ngot: ${diags.map((d) => d.code + " " + d.message).join(" | ")}`);
   }
 });
+
+test("editions: pinned 0.1 compiles; future edition names the needed compiler version", () => {
+  const old = compile(`edition 0.1\nmain {\n    print("hi")\n}\n`, { file: "old.noct" });
+  assert.equal(old.ok, true, old.diagnostics.map((d) => d.message).join("; "));
+  const future = compile(`edition 0.9\nmain { }\n`, { file: "future.noct" });
+  assert.equal(future.ok, false);
+  assert.ok(future.diagnostics.some((d) => d.code === "E170" && /0\.9/.test(d.message)));
+  const dep = compile(`main {\n    fail "boom"\n}\n`, { file: "dep.noct" });
+  assert.ok(dep.diagnostics.some((d) => d.code === "W010"));
+  const pinned = compile(`edition 0.1\nmain {\n    fail "boom"\n}\n`, { file: "pinned.noct" });
+  assert.ok(!pinned.diagnostics.some((d) => d.code === "W010"));
+});
+
+test("edition 0.1 stability programs compile and run", () => {
+  const dir = join(ROOT, "compiler", "test", "stability");
+  const cases = [
+    ["hello_01.noct", "hi Night\n"],
+    ["operators_01.noct", "2 4\n"],
+  ];
+  for (const [name, expected] of cases) {
+    const r = cli(["run", join(dir, name)], { cwd: dir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, expected);
+  }
+});

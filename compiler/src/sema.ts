@@ -3,6 +3,9 @@ import {
   StructDecl, ClassDecl, TestDecl, EnumDecl, Call, Member, Ident, FieldDecl,
   tyIsList, tyListElem, PropDecl, PropInfo,
 } from "./types.ts";
+import { VERSION } from "./brand.ts";
+
+export const SUPPORTED_EDITIONS = ["0.1", "0.2"];
 
 export const UNKNOWN = "?";
 
@@ -198,6 +201,7 @@ function typeName(t: Ty): string {
 }
 
 export class Sema {
+  edition = "0.2";
   private skipPropHasGetCheck = false;
   diags: Diagnostic[] = [];
   funcs = new Map<string, FuncInfo>();
@@ -243,6 +247,14 @@ export class Sema {
   private readSettings(program: Program): void {
     let seen = false;
     for (const d of program.decls) {
+      if (d.kind === "edition") {
+        if (!SUPPORTED_EDITIONS.includes(d.value)) {
+          this.regError("E170", `This file pins Noctis edition \`${d.value}\`, which this compiler (${VERSION}) does not support. Supported editions: ${SUPPORTED_EDITIONS.join(", ")}.`, d.loc, `Use a compiler that supports edition ${d.value}, or change the directive to a supported edition.`);
+        } else {
+          this.edition = d.value;
+        }
+        continue;
+      }
       if (d.kind !== "settings") continue;
       if (d.group !== "gc") {
         this.regError("E130", `Noctis has no settings group named \`${d.group}\`.`, d.loc, "Use `settings gc { ... }`.");
@@ -920,6 +932,9 @@ export class Sema {
       case "continue":
         return;
       case "fail": {
+        if (this.edition !== "0.1" && s.value && s.value.kind === "str") {
+          this.error("W010", "The string form of `fail` is deprecated in edition 0.2.", s.loc, "Use a named failure: add `fails Name` to the header and write `fail Name`.", "type", "warning");
+        }
         if (s.value) {
           if (s.value.kind === "ident") {
             // An error name, not a variable.

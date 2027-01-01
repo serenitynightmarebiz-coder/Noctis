@@ -133,6 +133,12 @@ export interface EnumDecl {
   isPublic: boolean;
 }
 
+export interface EditionDecl {
+  kind: "edition";
+  value: string;
+  loc: Loc;
+}
+
 export interface SettingsDecl {
   kind: "settings";
   group: string;
@@ -148,6 +154,7 @@ export type TopDecl =
   | ImportDecl
   | FileNeeds
   | EnumDecl
+  | EditionDecl
   | SettingsDecl;
 
 export interface Program {

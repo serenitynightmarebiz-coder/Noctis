@@ -1,0 +1,5 @@
+edition 0.1
+
+main {
+    print("hi Night")
+}
