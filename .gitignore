@@ -9,3 +9,4 @@ site/playwright-report/
 site/tsconfig.tsbuildinfo
 *.o
 *.exe
+/freebuff-sites-build/

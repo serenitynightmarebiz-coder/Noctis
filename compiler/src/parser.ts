@@ -1,4 +1,4 @@
-import { diag, Diagnostic, Loc, Program, TopDecl, FuncDecl, Param, Block, Stmt, Expr, Ty, FieldDecl, StructDecl, ClassDecl, TestDecl } from "./types.ts";
+import { diag, Diagnostic, Loc, Program, TopDecl, FuncDecl, Param, Block, Stmt, Expr, Ty, FieldDecl, StructDecl, ClassDecl, TestDecl, PropDecl } from "./types.ts";
 
 export interface ParseResult {
   program: Program;
@@ -130,7 +130,7 @@ export function tokenize(source: string, file?: string): { tokens: Token[]; diag
   return { tokens, diagnostics };
 }
 
-const RESERVED_TOP = new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum"]);
+const RESERVED_TOP = new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum", "settings", "arena"]);
 
 class Parser {
   private p = 0;
@@ -193,6 +193,25 @@ class Parser {
       if (this.eat("fails")) readList(fails);
       if (onlyNeeds && this.at("needs")) { this.next(); readList(needs); }
       if (onlyNeeds || fails.length) return { kind: "fileNeeds", needs, fails, loc: this.loc(t) };
+    }
+    if (this.eat("settings")) {
+      const group = this.expectId("a settings group").value;
+      const entries: { key: string; value: string; loc: Loc }[] = [];
+      this.expect("{");
+      while (!this.at("}") && this.peek().kind !== "eof") {
+        const before = this.p;
+        const keyTok = this.expectId("a setting name");
+        this.expect(":", "after the setting name");
+        const valTok = this.peek();
+        let value = "";
+        if (valTok.kind === "str" || valTok.kind === "id" || valTok.kind === "num") { value = valTok.value; this.next(); }
+        else { this.err("E001", "A setting needs a value.", valTok, "Write `allocator: default`, `frame`, `pool`, or `custom`."); }
+        entries.push({ key: keyTok.value, value, loc: this.loc(keyTok) });
+        this.eat(","); this.eat(";");
+        if (this.p === before) this.next();
+      }
+      this.expect("}");
+      return { kind: "settings", group, entries, loc: this.loc(t) };
     }
     if (this.eat("test")) {
       const n = this.peek();
@@ -338,13 +357,14 @@ class Parser {
       this.expect(">");
       name += "<" + args.join(",") + ">";
     }
-    const map: Record<string, Ty> = { int: "i64", integer: "i64", i64: "i64", float: "f64", f64: "f64", string: "str", str: "str", text: "str", bool: "bool", boolean: "bool", void: "void", cstr: "cstr" };
+    const map: Record<string, Ty> = { int: "i64", integer: "i64", i64: "i64", float: "f64", f64: "f64", string: "str", str: "str", text: "str", bool: "bool", boolean: "bool", void: "void", cstr: "cstr", raw: "raw", ptr: "raw" };
     return map[name] ?? name;
   }
 
-  private parseFieldsAndMethods(owner: string, ownerParam: string): { fields: FieldDecl[]; methods: FuncDecl[] } {
+  private parseFieldsAndMethods(owner: string, ownerParam: string): { fields: FieldDecl[]; methods: FuncDecl[]; properties: PropDecl[] } {
     const fields: FieldDecl[] = [];
     const methods: FuncDecl[] = [];
+    const properties: PropDecl[] = [];
     this.expect("{");
     while (!this.at("}") && this.peek().kind !== "eof") {
       const before = this.p;
@@ -354,6 +374,35 @@ class Parser {
         if (this.eat("export")) { isExport = true; continue; }
         if (this.eat("extern")) { isExtern = true; continue; }
         break;
+      }
+      if (this.at("property")) {
+        const propLoc = this.loc(this.next());
+        const pn = this.expectId("a property name");
+        this.expect(":", "after the property name");
+        const pty = this.parseType();
+        this.expect("{");
+        let hasGet = false, getBody: Block | null = null, setParam: string | null = null, setBody: Block | null = null;
+        while (!this.at("}") && this.peek().kind !== "eof") {
+          const beforeProp = this.p;
+          if (this.eat("get")) {
+            if (this.eat("(")) { this.expect(")"); }
+            hasGet = true; getBody = this.parseBlock();
+          } else if (this.eat("set")) {
+            if (this.eat("(")) { const pv = this.expectId("a value name"); setParam = pv.value; this.expect(")"); }
+            else setParam = "value";
+            setBody = this.parseBlock();
+          } else {
+            this.err("E001", "Expected `get` or `set` in a property.", this.peek(), "Write `get { ... }` or `set(value) { ... }`.");
+            this.next();
+          }
+          this.eat(","); this.eat(";");
+          if (this.p === beforeProp) this.next();
+        }
+        this.expect("}");
+        if (!hasGet && !setBody) this.err("E021", `The property \`${pn.value}\` has no get or set block.`, pn, "Add `get { ... }` and/or `set(value) { ... }`.");
+        properties.push({ name: pn.value, ty: pty, hasGet, getBody, setParam, setBody, loc: this.loc(pn) });
+        this.eat(","); this.eat(";");
+        continue;
       }
       if (this.eat("fn")) hasFn = true;
       if (this.at("new") && this.peek(1).value === "(") {
@@ -368,11 +417,26 @@ class Parser {
           isMethod: true, owner, ownerParam, hasFnKeyword: hasFn,
         });
       } else if (this.at("operator")) {
-        // Operator overloading is reserved for a later release. Give a clear message and skip it.
-        const bad = this.peek();
-        this.err("E097", "Operator overloading is not part of Noctis 0.1.", bad, "Write a named method such as `add` for now.");
-        while (this.peek().kind !== "eof" && !this.at("{")) this.next();
-        if (this.at("{")) this.skipBalanced();
+        const opTok = this.peek(1);
+        const ops = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
+        if (!ops.includes(opTok.value)) {
+          this.err("E097", `Noctis does not support the operator \`${opTok.value}\` on a type.`, opTok, "Supported operators: + - * / % == != < <= > >=");
+          while (this.peek().kind !== "eof" && !this.at("{")) this.next();
+          if (this.at("{")) this.skipBalanced();
+        } else {
+          this.next(); this.next();
+          const rest = this.parseParamList();
+          let ret: Ty | null = null;
+          if (this.eat("->")) ret = this.parseType();
+          const { needs, fails } = this.parseNeedsFails();
+          const body = this.parseBlock();
+          const selfParam: Param = { name: "self", ty: owner, isMut: false, isMove: false, loc: this.loc(opTok) };
+          methods.push({
+            kind: "func", name: "operator" + opTok.value, params: [selfParam, ...rest], returnType: ret, needs, fails, body, loc: this.loc(opTok),
+            isPublic: true, isExport: false, isExtern: false, strict: hasFn || needs.length > 0 || fails.length > 0,
+            isMethod: true, owner, ownerParam, hasFnKeyword: hasFn,
+          });
+        }
       } else {
         const nameTok = this.peek();
         if (hasFn || this.peek(1).value === "(") {
@@ -393,7 +457,7 @@ class Parser {
       if (this.p === before) this.next();
     }
     this.expect("}");
-    return { fields, methods };
+    return { fields, methods, properties };
   }
 
   private parseParamList(): Param[] {
@@ -415,16 +479,16 @@ class Parser {
 
   private parseStruct(isPublic: boolean): StructDecl {
     const n = this.expectId("a struct name");
-    const { fields, methods } = this.parseFieldsAndMethods(n.value, "self");
-    return { kind: "struct", name: n.value, fields, methods, loc: this.loc(n), isPublic };
+    const { fields, methods, properties } = this.parseFieldsAndMethods(n.value, "self");
+    return { kind: "struct", name: n.value, fields, methods, properties, loc: this.loc(n), isPublic };
   }
 
   private parseClass(isPublic: boolean): ClassDecl {
     const n = this.expectId("a class name");
     let ext: string | null = null;
     if (this.eat("extends")) ext = this.expectId("a base class name").value;
-    const { fields, methods } = this.parseFieldsAndMethods(n.value, "self");
-    return { kind: "class", name: n.value, extends: ext, fields, methods, loc: this.loc(n), isPublic };
+    const { fields, methods, properties } = this.parseFieldsAndMethods(n.value, "self");
+    return { kind: "class", name: n.value, extends: ext, fields, methods, properties, loc: this.loc(n), isPublic };
   }
 
   private parseEnum(isPublic: boolean): TopDecl {
@@ -522,6 +586,20 @@ class Parser {
       if (!this.at("}") && !this.at(";") && !this.at("else")) value = this.parseExpr();
       this.eat(";");
       return { kind: "fail", value, loc: this.loc(t) };
+    }
+    if (this.eat("defer")) {
+      const inner = this.parseStmt();
+      if (!inner) return { kind: "block", body: { kind: "block", stmts: [], loc: this.loc(t) }, loc: this.loc(t) };
+      return { kind: "defer", stmt: inner, loc: this.loc(t) };
+    }
+    if (this.eat("unchecked")) {
+      const body = this.parseBlock();
+      return { kind: "unchecked", body, loc: this.loc(t) };
+    }
+    if (this.eat("arena")) {
+      const n = this.expectId("an arena name");
+      const body = this.parseBlock();
+      return { kind: "arena", name: n.value, body, loc: this.loc(t) };
     }
     if (this.at("{")) {
       return { kind: "block", body: this.parseBlock(), loc: this.loc(t) };

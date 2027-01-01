@@ -1,0 +1,28 @@
+// SQLite through the existing C interop. Build and run with:
+//   noctis run examples/sqlite.noct --link examples/sqlite_helper.c
+extern "C" fn sqlite_open(path: cstr) -> i64
+extern "C" fn sqlite_close(db: i64)
+extern "C" fn sqlite_exec(db: i64, sql: cstr) -> i64
+extern "C" fn sqlite_insert_user(db: i64, name: cstr, age: i64) -> i64
+extern "C" fn sqlite_count(db: i64) -> i64
+extern "C" fn sqlite_total_age(db: i64) -> i64
+extern "C" fn sqlite_name(db: i64, id: i64) -> cstr
+extern "C" fn sqlite_error(db: i64) -> cstr
+
+main {
+    let db = sqlite_open(":memory:")
+    if db == 0 {
+        print("SQLite is not available:", "libsqlite3 missing")
+        return
+    }
+    if sqlite_exec(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, age INTEGER)") != 0 {
+        print("schema error:", sqlite_error(db))
+        sqlite_close(db)
+        return
+    }
+    sqlite_insert_user(db, "Ada", 36)
+    sqlite_insert_user(db, "Linus", 56)
+    sqlite_insert_user(db, "Grace", 85)
+    print("rows:", sqlite_count(db), "total age:", sqlite_total_age(db), "id 2:", sqlite_name(db, 2))
+    sqlite_close(db)
+}

@@ -75,13 +75,13 @@ function runTool(cmd: string, args: string[], inherit = false): { status: number
   };
 }
 
-function buildNative(cCode: string, outPath: string, linkFiles: string[], opt = 0): { ok: boolean; error: string } {
+function buildNative(cCode: string, outPath: string, linkFiles: string[], opt = 2): { ok: boolean; error: string } {
   const dir = mkdtempSync(join(tmpdir(), "noctis-"));
   try {
     const cfile = join(dir, "main.c");
     writeFileSync(cfile, cCode);
     const mainObj = join(dir, "main.o");
-    let r = runTool("gcc", [`-O${opt}`, "-std=gnu11", "-w", "-c", cfile, "-o", mainObj]);
+    let r = runTool("gcc", [`-O${opt}`, "-fno-strict-aliasing", "-std=gnu11", "-w", "-c", cfile, "-o", mainObj]);
     if (r.missing) return { ok: false, error: "gcc was not found. Install gcc to build native programs." };
     if (r.status !== 0) return { ok: false, error: r.stderr || "gcc failed to compile the generated C" };
     const objs = [mainObj];
@@ -403,7 +403,7 @@ function buildOrRun(args: string[], runAfter: boolean): number {
   let testMode = false;
   let lib = false;
   let json = false;
-  let opt = 0;
+  let opt = 2;
   const linkFiles: string[] = [];
   const positional: string[] = [];
   const programArgs: string[] = [];

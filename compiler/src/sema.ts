@@ -97,6 +97,14 @@ interface VarInfo {
   moved: boolean;
   loc: Loc;
   used: boolean;
+  freed?: boolean;
+}
+
+export interface GcSettings {
+  allocator: "default" | "frame" | "pool" | "custom" | "c";
+  frameLimit: number;
+  allocFn: string | null;
+  freeFn: string | null;
 }
 
 interface StdSpec {
@@ -127,11 +135,31 @@ const STD: Record<string, StdSpec> = {
   "std.math.abs": { params: ["numeric"], ret: "numeric", needs: [] },
   "std.math.min": { params: ["numeric", "numeric"], ret: "numeric", needs: [] },
   "std.math.max": { params: ["numeric", "numeric"], ret: "numeric", needs: [] },
+  "std.json.encode_str": { params: ["str"], ret: "str", needs: [] },
+  "std.json.encode_i64": { params: ["i64"], ret: "str", needs: [] },
+  "std.json.encode_f64": { params: ["f64"], ret: "str", needs: [] },
+  "std.json.encode_bool": { params: ["bool"], ret: "str", needs: [] },
+  "std.json.object": { params: ["[str]", "[str]"], ret: "str", needs: [] },
+  "std.json.array": { params: ["[str]"], ret: "str", needs: [] },
+  "std.json.has": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.json.get_str": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.json.get_raw": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.json.get_i64": { params: ["str", "str"], ret: "i64", needs: [] },
+  "std.json.get_f64": { params: ["str", "str"], ret: "f64", needs: [] },
+  "std.json.get_bool": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.json.keys": { params: ["str"], ret: "[str]", needs: [] },
+  "std.regex.is_match": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.regex.find": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.regex.replace": { params: ["str", "str", "str"], ret: "str", needs: [] },
+  "std.http.get": { params: ["str"], ret: "str", needs: ["Network"] },
+  "std.http.post": { params: ["str", "str"], ret: "str", needs: ["Network"] },
+  "std.mem.live_bytes": { params: [], ret: "i64", needs: [] },
+  "std.mem.live_objects": { params: [], ret: "i64", needs: [] },
 };
 
-const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math"]);
+const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem"]);
 
-const BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input"];
+const BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input", "alloc", "free", "raw_alloc", "raw_free"];
 
 function lev(a: string, b: string): number {
   const dp: number[] = [];
@@ -169,6 +197,7 @@ export class Sema {
   structs = new Map<string, StructInfo>();
   classes = new Map<string, ClassInfo>();
   enums = new Map<string, EnumInfo>();
+  settings: GcSettings = { allocator: "default", frameLimit: 0, allocFn: null, freeFn: null };
   exprTy = new Map<Expr, Ty>();
   callRes = new Map<Call, CallRes>();
   memberRes = new Map<Member, MemberRes>();
@@ -184,9 +213,12 @@ export class Sema {
   private classDrafts = new Map<string, { decl: ClassDecl; ownFields: FieldInfo[]; ownMethods: MethodInfo[]; ownCtor: MethodInfo | null }>();
   private methodWork: { kind: "class" | "struct"; owner: string; info: MethodInfo }[] = [];
   private tests: TestDecl[] = [];
+  private inUnchecked = 0;
+  private deferStack: string[][] = [];
 
   constructor(program: Program, opts: { lint?: boolean } = {}) {
     this.lint = !!opts.lint;
+    this.readSettings(program);
     this.register(program);
     for (let pass = 0; pass < 6; pass++) {
       this.changed = false;
@@ -197,6 +229,38 @@ export class Sema {
     this.checkOverrides();
     this.runPass(true);
     this.diags = [...this.regDiags, ...this.diags];
+  }
+
+  // ---------- settings ----------
+
+  private readSettings(program: Program): void {
+    let seen = false;
+    for (const d of program.decls) {
+      if (d.kind !== "settings") continue;
+      if (d.group !== "gc") {
+        this.regError("E130", `Noctis has no settings group named \`${d.group}\`.`, d.loc, "Use `settings gc { ... }`.");
+        continue;
+      }
+      if (seen) this.regError("E021", "This file has two `settings gc` blocks.", d.loc, "Keep one `settings gc` block.");
+      seen = true;
+      for (const en of d.entries) {
+        if (en.key === "allocator") {
+          const vals = ["default", "frame", "pool", "custom", "c"];
+          if (!vals.includes(en.value)) this.regError("E131", `Unknown allocator \`${en.value}\`.`, en.loc, "Use `default`, `frame`, `pool`, `custom`, or `c`.");
+          else this.settings.allocator = en.value as GcSettings["allocator"];
+        } else if (en.key === "frame_limit") {
+          const n = Number(en.value.replace(/_/g, ""));
+          if (!Number.isFinite(n) || n < 0) this.regError("E132", "`frame_limit` needs a whole number of bytes.", en.loc, "Write a non-negative number, such as `frame_limit: 1048576`.");
+          else this.settings.frameLimit = Math.floor(n);
+        } else if (en.key === "alloc") {
+          this.settings.allocFn = en.value;
+        } else if (en.key === "free") {
+          this.settings.freeFn = en.value;
+        } else {
+          this.regError("E133", `Unknown setting \`${en.key}\`.`, en.loc, "Settings are `allocator`, `frame_limit`, `alloc`, and `free`.");
+        }
+      }
+    }
   }
 
   // ---------- registration ----------
@@ -361,6 +425,23 @@ export class Sema {
     };
     for (const f of this.funcs.values()) fix(f);
     for (const w of this.methodWork) fix(w.info);
+    if (this.settings.allocator === "frame") {
+      for (const f of this.funcs.values()) {
+        if (!f.decl.isExtern && f.returnType === "raw") {
+          this.regError("E141", `\`${f.name}\` returns a raw buffer while \`settings gc\` uses the frame allocator.`, f.decl.loc, "Frame buffers are freed when the function exits; use the default allocator or `pool` for returned buffers.");
+        }
+      }
+    }
+    if (this.settings.allocator === "custom") {
+      const a = this.settings.allocFn ? this.funcs.get(this.settings.allocFn) : undefined;
+      const fr = this.settings.freeFn ? this.funcs.get(this.settings.freeFn) : undefined;
+      if (!a || !fr) {
+        this.regError("E142", "`settings gc { allocator: custom }` needs `alloc:` and `free:` functions.", this.funcs.get("main")?.decl.loc ?? ({ line: 1, col: 1, endCol: 1 } as Loc), "Write functions such as `fn my_alloc(n: i64) -> raw` and `fn my_free(p: raw)`, and name them in the settings block.");
+      } else {
+        if (a.params.length !== 1 || a.params[0] !== "i64" || a.returnType !== "raw") this.regError("E142", `\`${a.name}\` must have signature \`(i64) -> raw\` to be the allocator.`, a.decl.loc, "Write `fn my_alloc(n: i64) -> raw`.");
+        if (fr.params.length !== 1 || fr.params[0] !== "raw" || (fr.returnType !== "void" && fr.returnType !== UNKNOWN)) this.regError("E142", `\`${fr.name}\` must have signature \`(raw) -> void\` to be the deallocator.`, fr.decl.loc, "Write `fn my_free(p: raw)`.");
+      }
+    }
     const abi = new Set(["i64", "f64", "bool", "cstr", "void"]);
     for (const f of this.funcs.values()) {
       const d = f.decl;
@@ -448,6 +529,18 @@ export class Sema {
   private pushScope(): void { this.scopes.push(new Map()); }
   private popScope(): void { this.scopes.pop(); }
 
+  private snapshotFreed(): Map<VarInfo, boolean> {
+    const m = new Map<VarInfo, boolean>();
+    for (const sc of this.scopes) for (const v of sc.values()) m.set(v, !!v.freed);
+    return m;
+  }
+  private restoreFreed(snap: Map<VarInfo, boolean>): void {
+    for (const sc of this.scopes) for (const v of sc.values()) v.freed = snap.get(v) ?? false;
+  }
+  private unionFreed(a: Map<VarInfo, boolean>, b: Map<VarInfo, boolean>): void {
+    for (const sc of this.scopes) for (const v of sc.values()) v.freed = !!a.get(v) || !!b.get(v);
+  }
+
   private lookup(name: string): VarInfo | undefined {
     for (let i = this.scopes.length - 1; i >= 0; i--) {
       const v = this.scopes[i]!.get(name);
@@ -461,7 +554,7 @@ export class Sema {
     if (scope.has(name)) {
       this.error("E021", `The variable \`${name}\` is already declared in this block.`, loc, "Use another name, or assign to the existing variable.");
     }
-    const v: VarInfo = { ty, isConst, moved: false, loc, used: false };
+    const v: VarInfo = { ty, isConst, moved: false, loc, used: false, freed: false };
     scope.set(name, v);
     this.declared.push({ name, v });
   }
@@ -541,7 +634,13 @@ export class Sema {
 
   private analyzeBlock(block: Block, newScope: boolean): void {
     if (newScope) this.pushScope();
+    this.deferStack.push([]);
     for (const s of block.stmts) this.analyzeStmt(s);
+    const defers = this.deferStack.pop()!;
+    for (const name of defers) {
+      const v = this.lookup(name);
+      if (v) v.freed = true;
+    }
     if (newScope) this.popScope();
   }
 
@@ -569,7 +668,16 @@ export class Sema {
       case "assign": {
         const t = s.target;
         const vt = this.inferExpr(s.value);
-        const tt = this.inferExpr(t);
+        let tt: Ty;
+        const targetLocal = t.kind === "ident" ? this.lookup(t.name) : undefined;
+        if (t.kind === "ident" && targetLocal) {
+          targetLocal.used = true;
+          tt = targetLocal.ty;
+          this.exprTy.set(t, tt);
+          this.identRes.set(t, { kind: "local", ty: tt, name: t.name });
+        } else {
+          tt = this.inferExpr(t);
+        }
         if (s.op === "+=") {
           if (tt === "str") {
             if (["str", "i64", "f64", "bool"].includes(vt)) { /* ok, converts */ }
@@ -590,6 +698,10 @@ export class Sema {
           if (v) {
             if (v.isConst) this.error("E051", `Cannot assign to \`${t.name}\` because it is a constant.`, t.loc, `Remove \`const\` from the declaration, or use another name.`, "ownership");
             if (v.moved) this.error("E050", `\`${t.name}\` was moved and cannot be used again.`, t.loc, `Do not use \`move\` on \`${t.name}\`, or declare a new variable.`, "ownership");
+            if (v.freed) {
+              if (s.op === "=") v.freed = false;
+              else this.error("E120", `\`${t.name}\` was freed and cannot be used here.`, t.loc, "Assign a new buffer with `=` before using it again.", "ownership");
+            }
           } else if (!(st.selfType && this.fieldOf(st.selfType, t.name))) {
             this.error("E036", `Noctis does not know the name \`${t.name}\`.`, t.loc, this.undefinedHint(t.name));
           }
@@ -621,17 +733,26 @@ export class Sema {
       case "if": {
         const ct = this.inferExpr(s.cond);
         this.expectType(ct, "bool", s.cond.loc, "the condition of `if`", s.cond);
+        const before = this.snapshotFreed();
         this.analyzeBlock(s.then, true);
+        const afterThen = this.snapshotFreed();
+        this.restoreFreed(before);
         if (s.else) {
           if (s.else.kind === "block") this.analyzeBlock(s.else, true);
           else this.analyzeStmt(s.else);
         }
+        const afterElse = this.snapshotFreed();
+        this.unionFreed(afterThen, afterElse);
         return;
       }
       case "while": {
         const ct = this.inferExpr(s.cond);
         this.expectType(ct, "bool", s.cond.loc, "the condition of `while`", s.cond);
+        const before = this.snapshotFreed();
         this.analyzeBlock(s.body, true);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
         return;
       }
       case "forRange": {
@@ -642,7 +763,11 @@ export class Sema {
         this.pushScope();
         const v: VarInfo = { ty: "i64", isConst: true, moved: false, loc: s.varLoc, used: true };
         this.scopes[this.scopes.length - 1]!.set(s.varName, v);
+        const before = this.snapshotFreed();
         this.analyzeBlock(s.body, false);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
         this.popScope();
         return;
       }
@@ -656,7 +781,11 @@ export class Sema {
         this.pushScope();
         const v: VarInfo = { ty: elem, isConst: true, moved: false, loc: s.varLoc, used: true };
         this.scopes[this.scopes.length - 1]!.set(s.varName, v);
+        const before = this.snapshotFreed();
         this.analyzeBlock(s.body, false);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
         this.popScope();
         return;
       }
@@ -678,7 +807,52 @@ export class Sema {
         }
         return;
       }
-      case "block": this.analyzeBlock(s.body, true); return;
+      case "block": {
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, true);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        return;
+      }
+      case "defer": {
+        const inner = s.stmt;
+        const okShape = inner.kind === "expr" && inner.expr.kind === "call" && inner.expr.callee.kind === "ident" && inner.expr.callee.name === "free" && inner.expr.args.length === 1 && inner.expr.args[0]!.kind === "ident";
+        if (!okShape) {
+          this.error("E122", "`defer` supports `defer free(buffer)` in Noctis 0.1.", s.loc, "Write `defer free(buffer)` to free a raw buffer on every exit from this block.");
+          if (inner.kind === "expr") this.inferExpr(inner.expr);
+          return;
+        }
+        const call = inner.expr as Extract<Expr, { kind: "call" }>;
+        const name = (call.args[0] as Ident).name;
+        const v = this.lookup(name);
+        if (!v) {
+          this.error("E036", `Noctis does not know the name \`${name}\`.`, call.args[0]!.loc, this.undefinedHint(name));
+          return;
+        }
+        v.used = true;
+        if (v.ty !== "raw") this.error("E125", `\`free\` needs a raw buffer, but \`${name}\` has type \`${typeName(v.ty)}\`.`, call.args[0]!.loc, "Use `defer free` only on a buffer from `alloc`.");
+        if (v.freed) this.error("E120", `\`${name}\` was freed and cannot be used here.`, call.args[0]!.loc, "Remove the earlier `free`.", "ownership");
+        if (this.deferStack[this.deferStack.length - 1]!.includes(name)) this.error("E121", `\`${name}\` already has a deferred free in this block.`, s.loc, "Remove the second `defer free`.", "ownership");
+        this.deferStack[this.deferStack.length - 1]!.push(name);
+        this.callRes.set(call, { kind: "builtin", name: "free" });
+        this.exprTy.set(call, "void");
+        return;
+      }
+      case "unchecked": {
+        this.inUnchecked++;
+        this.analyzeBlock(s.body, true);
+        this.inUnchecked--;
+        return;
+      }
+      case "arena": {
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, true);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        return;
+      }
     }
   }
 
@@ -725,6 +899,9 @@ export class Sema {
         const v = this.lookup(e.name);
         if (v) {
           v.used = true;
+          if (v.freed) {
+            this.error("E120", `\`${e.name}\` was freed and cannot be used here.`, e.loc, "Do not use a buffer after `free`. Allocate a new one, or remove the `free`.", "ownership");
+          }
           if (v.moved) {
             const isMoveOperand = false;
             this.error("E050", `\`${e.name}\` was moved and cannot be used again.`, e.loc, `Remove \`move\` from the earlier use, or declare a new variable.`, "ownership");
@@ -827,7 +1004,10 @@ export class Sema {
         this.expectType(it, "i64", e.index.loc, "a list index", e.index);
         if (tyIsList(ot)) ty = tyListElem(ot);
         else if (ot === "str" || ot === "cstr") ty = "str";
-        else if (ot !== UNKNOWN) this.error("E030", `\`${typeName(ot)}\` cannot be indexed.`, e.loc, "Only lists and text can use `[...]`.");
+        else if (ot === "raw") {
+          if (this.inUnchecked === 0) this.error("E123", "Indexing a raw buffer needs an `unchecked` block.", e.loc, "Wrap this access in `unchecked { ... }` after you check the bounds yourself.");
+          ty = "i64";
+        } else if (ot !== UNKNOWN) this.error("E030", `\`${typeName(ot)}\` cannot be indexed.`, e.loc, "Only lists, text, and raw buffers can use `[...]`.");
         break;
       }
       case "binary": {
@@ -1179,6 +1359,62 @@ export class Sema {
 
   private inferBuiltin(name: string, e: Extract<Expr, { kind: "call" }>, _argStart: number): Ty | null {
     const argTys = (): Ty[] => e.args.map((a) => this.inferExpr(a));
+    if (name === "alloc") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) this.error("E037", "`alloc` needs one count.", e.loc, "Write `alloc(count)`.");
+      if (e.args[0]) {
+        const t = this.inferExpr(e.args[0]);
+        this.expectType(t, "i64", e.args[0].loc, "the count of `alloc`", e.args[0]);
+      }
+      return "raw";
+    }
+    if (name === "free") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) { this.error("E037", "`free` needs one buffer.", e.loc, "Write `free(buffer)`."); return "void"; }
+      const a = e.args[0]!;
+      if (a.kind !== "ident") {
+        this.error("E124", "`free` needs a local buffer variable.", a.loc, "Keep the buffer in a `let` variable, then write `free(buffer)`.");
+        for (const x of e.args) this.inferExpr(x);
+        return "void";
+      }
+      const v = this.lookup(a.name);
+      if (!v) { this.error("E036", `Noctis does not know the name \`${a.name}\`.`, a.loc, this.undefinedHint(a.name)); return "void"; }
+      v.used = true;
+      this.exprTy.set(a, v.ty);
+      this.identRes.set(a, { kind: "local", ty: v.ty, name: a.name });
+      if (v.ty !== "raw") this.error("E125", `\`free\` needs a raw buffer, but \`${a.name}\` has type \`${typeName(v.ty)}\`.`, a.loc, "Use `free` only on a buffer from `alloc`.");
+      if (v.freed) this.error("E121", `\`${a.name}\` is already freed.`, a.loc, "Remove the second `free`, or allocate a new buffer.", "ownership");
+      v.freed = true;
+      return "void";
+    }
+    if (name === "raw_alloc") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) this.error("E037", "`raw_alloc` needs one count.", e.loc, "Write `raw_alloc(count)`.");
+      if (e.args[0]) {
+        const t = this.inferExpr(e.args[0]);
+        this.expectType(t, "i64", e.args[0].loc, "the count of `raw_alloc`", e.args[0]);
+      }
+      return "raw";
+    }
+    if (name === "raw_free") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) { this.error("E037", "`raw_free` needs one buffer.", e.loc, "Write `raw_free(buffer)`."); return "void"; }
+      const a = e.args[0]!;
+      if (a.kind !== "ident") {
+        this.error("E124", "`raw_free` needs a local buffer variable.", a.loc, "Keep the buffer in a `let` variable.");
+        for (const x of e.args) this.inferExpr(x);
+        return "void";
+      }
+      const v = this.lookup(a.name);
+      if (!v) { this.error("E036", `Noctis does not know the name \`${a.name}\`.`, a.loc, this.undefinedHint(a.name)); return "void"; }
+      v.used = true;
+      this.exprTy.set(a, v.ty);
+      this.identRes.set(a, { kind: "local", ty: v.ty, name: a.name });
+      if (v.ty !== "raw") this.error("E125", `\`raw_free\` needs a raw buffer, but \`${a.name}\` has type \`${typeName(v.ty)}\`.`, a.loc);
+      if (v.freed) this.error("E121", `\`${a.name}\` is already freed.`, a.loc, "Remove the second free.", "ownership");
+      v.freed = true;
+      return "void";
+    }
     if (name === "print" || name === "println") {
       const tys = argTys();
       this.callRes.set(e, { kind: "builtin", name });

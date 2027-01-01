@@ -74,11 +74,22 @@ export interface FieldDecl {
   loc: Loc;
 }
 
+export interface PropDecl {
+  name: string;
+  ty: Ty;
+  hasGet: boolean;
+  getBody: Block | null;
+  setParam: string | null;
+  setBody: Block | null;
+  loc: Loc;
+}
+
 export interface StructDecl {
   kind: "struct";
   name: string;
   fields: FieldDecl[];
   methods: FuncDecl[];
+  properties?: PropDecl[];
   loc: Loc;
   isPublic: boolean;
 }
@@ -89,6 +100,7 @@ export interface ClassDecl {
   extends: string | null;
   fields: FieldDecl[];
   methods: FuncDecl[];
+  properties?: PropDecl[];
   loc: Loc;
   isPublic: boolean;
 }
@@ -121,6 +133,13 @@ export interface EnumDecl {
   isPublic: boolean;
 }
 
+export interface SettingsDecl {
+  kind: "settings";
+  group: string;
+  entries: { key: string; value: string; loc: Loc }[];
+  loc: Loc;
+}
+
 export type TopDecl =
   | FuncDecl
   | StructDecl
@@ -128,7 +147,8 @@ export type TopDecl =
   | TestDecl
   | ImportDecl
   | FileNeeds
-  | EnumDecl;
+  | EnumDecl
+  | SettingsDecl;
 
 export interface Program {
   decls: TopDecl[];
@@ -209,6 +229,9 @@ export interface BreakStmt { kind: "break"; loc: Loc }
 export interface ContinueStmt { kind: "continue"; loc: Loc }
 export interface FailStmt { kind: "fail"; value: Expr | null; loc: Loc }
 export interface BlockStmt { kind: "block"; body: Block; loc: Loc }
+export interface DeferStmt { kind: "defer"; stmt: Stmt; loc: Loc }
+export interface UncheckedStmt { kind: "unchecked"; body: Block; loc: Loc }
+export interface ArenaStmt { kind: "arena"; name: string; body: Block; loc: Loc }
 
 export type Stmt =
   | LetStmt
@@ -222,7 +245,10 @@ export type Stmt =
   | BreakStmt
   | ContinueStmt
   | FailStmt
-  | BlockStmt;
+  | BlockStmt
+  | DeferStmt
+  | UncheckedStmt
+  | ArenaStmt;
 
 export interface Block {
   kind: "block";

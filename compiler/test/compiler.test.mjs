@@ -411,3 +411,55 @@ test("not-implemented commands exit with a clear message", () => {
     assert.match(r.stderr, /not implemented in 0\.1/);
   }
 });
+
+test("exact GC is correct at -O2 (and -O0, -O3) under stress with strings, lists, classes and structs", () => {
+  const dir = tmp();
+  const src = `class Box {\n    label: str\n    nums: [i64]\n    fn new(label: str) {\n        self.label = label\n        self.nums = [1, 2, 3]\n    }\n    fn total(self) -> i64 {\n        let t = 0\n        for x in self.nums { t += x }\n        return t\n    }\n}\nclass Tagged {\n    box: Box\n    words: [str]\n    fn new(b: Box) {\n        self.box = b\n        self.words = ["w", "z"]\n    }\n}\nstruct Pair {\n    a: str\n    xs: [i64]\n}\nmain {\n    let keep: [str] = []\n    let boxes: [Box] = []\n    let tags: [Tagged] = []\n    for i in 0..300 {\n        let b = Box("b" + i)\n        b.nums.push(i)\n        boxes.push(b)\n        tags.push(Tagged(b))\n        keep.push("k" + i)\n        if keep.len() > 25 { keep = ["reset " + i] }\n    }\n    let p = Pair { a: "pair", xs: [4, 5] }\n    let q = Pair { a: p.a + "!", xs: [p.xs[0], 7] }\n    print(keep.len(), boxes.len(), boxes[299].label, boxes[299].total(), tags[299].words[1], p.a + q.a, q.xs[1])\n}\n`;
+  const expected = "25 300 b299 305 z pairpair! 7\n";
+  const env = { NOCTIS_GC_STRESS: "1", NOCTIS_GC_STATS: "1" };
+  for (const args of [[], ["--opt", "0"], ["--opt", "3"]]) {
+    const r = runProgram(dir, "gc2.noct", src, { env, args });
+    assert.equal(r.status, 0, `args ${args.join(" ")}: ${r.stderr}`);
+    assert.equal(r.stdout, expected);
+    assert.match(r.stderr, /\[noctis gc\] allocations=\d+ collections=[1-9]\d*/);
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("non-escaping lists are freed at scope end without the collector", () => {
+  const dir = tmp();
+  const r = runProgram(dir, "owned.noct", `main {\n    let xs = [1, 2, 3]\n    xs.push(4)\n    print(xs[0], xs.len())\n    let ys = [9, 8]\n    print(ys)\n}\n`, { env: { NOCTIS_GC_STATS: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "1 4\n[9, 8]\n");
+  assert.match(r.stderr, /\[noctis gc\] allocations=\d+ collections=0 live_objects=0 live_bytes=0/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a loop body arena drops temporary lists each iteration without per-iteration GC allocation", () => {
+  const dir = tmp();
+  const src = `main {\n    let total = 0\n    for i in 0..5000 {\n        let xs = [i, i + 1, i + 2]\n        xs.push(7)\n        total += xs[0] + xs.len()\n    }\n    print(total)\n}\n`;
+  for (const stress of [false, true]) {
+    const env = stress ? { NOCTIS_GC_STATS: "1", NOCTIS_GC_STRESS: "1" } : { NOCTIS_GC_STATS: "1" };
+    const r = runProgram(dir, "arena.noct", src, { env });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "12517500\n");
+    assert.match(r.stderr, /allocations=0 collections=\d+ live_objects=0 live_bytes=0 arena_allocations=[1-9]\d*/);
+  }
+  // A list that escapes to a call result is still collected by the GC, not freed early.
+  const esc = runProgram(dir, "esc.noct", `fn make(xs: [i64]) -> [i64] {\n    let out = [xs[0]]\n    out.push(99)\n    return out\n}\nmain {\n    let a = [1, 2]\n    let b = make(a)\n    a.push(3)\n    print(a, b)\n}\n`, { env: { NOCTIS_GC_STATS: "1" } });
+  assert.equal(esc.status, 0, esc.stderr);
+  assert.equal(esc.stdout, "[1, 2, 3] [1, 99]\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("in-process time report is emitted only when requested", () => {
+  const dir = tmp();
+  const p = write(dir, "time.noct", `main {\n    print(1 + 1)\n}\n`);
+  const plain = cli(["run", p], { cwd: dir });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stderr, "");
+  const timed = cli(["run", p], { cwd: dir, env: { NOCTIS_TIME_REPORT: "1" } });
+  assert.equal(timed.status, 0, timed.stderr);
+  assert.match(timed.stderr, /\[noctis time\] \d+/);
+  rmSync(dir, { recursive: true, force: true });
+});
