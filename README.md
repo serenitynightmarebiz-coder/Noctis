@@ -36,6 +36,7 @@ This repository holds a working 0.1 compiler, command line tools, examples, meas
 and a website with a live WebAssembly playground. License: MIT.
 
 - Live site: https://noctis-v0nys3.freebuff.site
+- Download: https://github.com/serenitynightmarebiz-coder/Noctis/releases/tag/v0.1.0 (`noctis-0.1.0.tar.gz` and `noctis-0.1.0.zip`)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) and [good-first-issues.md](good-first-issues.md)
 
 ## Quick start
@@ -61,11 +62,11 @@ noctis test
 Setup and test commands:
 
 ```sh
-npm test                       # build compiler, then 28 compiler tests (last run: 28 pass, 0 fail)
+npm test                       # build compiler, then 35 compiler tests (last run: 35 pass, 0 fail)
 node benchmarks/run.mjs        # rebuild and measure fib, sum, sieve (writes benchmarks/results.json)
 ```
 
-The npm package is not published. Use the checkout or `npm link`.
+The npm package is not published. Use the checkout, the release download, or `npm link`.
 
 ### Install script
 
@@ -75,7 +76,7 @@ a `noctis` command in `$HOME/.local/bin` (override with `NOCTIS_HOME` and
 
 ```sh
 ./scripts/install.sh                 # install from this checkout
-./scripts/install.sh <git-url>       # clone that URL, then install
+./scripts/install.sh <git-url>        # clone that URL, then install
 ```
 
 The public repository URL is not set yet, so the one-liner today runs from a
@@ -112,6 +113,15 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | Benchmarks | Measured against C; Rust is not measured (no rustc) |
 | Website | Astryx + Vite; home, docs with URLs, playground, install, benchmarks, roadmap |
 | Not in 0.1 | Interfaces with default methods, generics, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
+
+## Documentation
+
+- [`docs/tour.md`](docs/tour.md): every feature that works in 0.1.0, with a tested example each.
+- [`docs/cli.md`](docs/cli.md): every command and flag, with real output.
+- [`docs/limits.md`](docs/limits.md): what 0.1.0 does not do yet, and the plan for later versions.
+- [`docs/spec.md`](docs/spec.md): the language rules.
+- [`docs/architecture.md`](docs/architecture.md): the compiler, backends and caches.
+- [`docs/roadmap.md`](docs/roadmap.md): working, partial and planned features.
 
 `docs/roadmap.md` and the site Roadmap page list the full working, partial, and planned sets.
 `docs/spec.md` holds the language rules; `docs/architecture.md` explains the compiler and caches.
@@ -207,7 +217,7 @@ compiler/src/       TypeScript compiler, CLI, runtime C, C and WASM backends
 compiler/test/      Node test suite
 examples/           Runnable programs, C interop, and the incremental project demo
 benchmarks/         Scripts, sources (Noctis, C, Rust), results.json, RESULTS.md
-docs/               spec.md, architecture.md, roadmap.md
+docs/               spec.md, architecture.md, roadmap.md, tour.md, cli.md, limits.md
 skills/noctis/      Agent skill file for Noctis
 site/               Astryx + Vite website and its Playwright spec
 scripts/            Compiler build, WASM smoke test, install.sh
@@ -228,3 +238,5 @@ scripts/            Compiler build, WASM smoke test, install.sh
 - Only Linux was tested. macOS and Windows are not tested.
 - The npm package is not published, and no public repository URL is set in the project files.
   The install script takes a folder or git URL as its argument until a public URL exists.
+
+See [`docs/limits.md`](docs/limits.md) for the complete list.
