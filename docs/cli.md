@@ -9,7 +9,7 @@ noctis --version
 noctis new <name> [--template cli|game|web]
 noctis check [files] [--json] [--lint] [--no-cache]
 noctis test [files] [--json] [--force] [--no-cache]
-noctis build <file> [-o out] [--emit c] [--target c|wasm] [--opt 0-3] [--lib] [--link file.c]
+noctis build <file> [-o out] [--emit c|llvm|ir] [--target c|wasm|llvm] [--opt 0-3] [--lto off|thin] [--lib] [--link file.c]
 noctis run <file> [-- args...]
 noctis fmt [files] [--check]
 noctis lint [files]
@@ -103,7 +103,9 @@ pass - arithmetic works (4.0 ms)
 ## `run`
 
 Builds and runs a file in one step. Arguments after `--` reach the program
-through `std.cli.args()`.
+through `std.cli.args()`. The built binary is cached in `.noctis/run-cache/`, keyed
+by source content, entry file, backend, `--opt`, `--lto`, compiler/tool versions and
+linked files. A cache hit runs the stored binary directly. Delete the folder to clear it.
 
 ```text
 $ noctis run main.noct
@@ -124,14 +126,21 @@ hello from demo
 Flags:
 
 - `-o <path>`: output file name.
-- `--opt 0-3`: gcc optimisation level. Default is 0. Use `--opt 2` for release
-  builds and benchmarks.
+- `--opt 0-3`: optimisation level. C builds default to gcc `-O2`; LLVM builds default to
+  clang `-O3`. Use `--opt 2` and `--opt 3` to compare.
+- `--lto off|thin`: LLVM path only. `thin` adds `-flto=thin` and links with `ld.lld`;
+  `off` is the default. The value `full` is refused with exit code 2.
 - `--emit c`: write the generated C instead of building.
 - `--emit llvm`: write LLVM IR text instead of building. The LLVM path covers scalars, text
   (`print`/`println`, `len`, `str(x)`, literals, `+` joins, `==`/`!=`), and lists of
   `i64`/`f64`/`bool`/`str` (index read and write, `push`, `pop`, `len`, `for x in list`).
-  Other features give E160. Text and list helpers come from a small C runtime shim
-  (`compiler/src/runtime_llvm.ts`) that `build` compiles and links with the module.
+  Other features give E160. Text and list operations are inline IR; helpers are
+  `alwaysinline` functions in the same module; string literals are static globals. The C shim
+  in `compiler/src/runtime_llvm.ts` holds only failure exits and `main`.
+- Bounds checks: `for x in list` checks the list length once per loop and loads elements
+  unchecked. `for i in 0..len(xs)` removes index checks in its body when the body does not
+  assign `i` and calls nothing that can change the list length. Other index reads/writes keep
+  an inline check; checks are not hoisted out of general loops.
 - `--emit ir`: write the typed IR as text instead of building.
 - `--target llvm`: force the LLVM path. If `clang` and `llc` are both missing it prints
   `noctis: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them`

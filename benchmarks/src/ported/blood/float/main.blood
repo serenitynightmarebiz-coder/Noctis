@@ -1,0 +1,15 @@
+namespace floatbench;
+
+pub fn main() needs { std.sys.Stdio } {
+    let s: str = "123.4567"
+    let bs: [u8] = s
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < 2000000u64 {
+        let v: f64 = std.num.parse_f64_bytes(bs) ?? 0.0
+        sum = sum + v
+        i = i + 1u64
+    }
+    let line: str = "sum=${sum.to_i64()}\n"
+    let _ = (try std.sys.Stdio.write_out(line)).ok()
+}

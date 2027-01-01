@@ -1,0 +1,8 @@
+main {
+    let text = "123.4567"
+    let sum = 0.0
+    for i in 0..2000000 {
+        sum += float(text)
+    }
+    print(int(sum))
+}

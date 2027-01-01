@@ -28,8 +28,8 @@ more; the sections at the end say where each part is meant to land.
 - No manual free, raw pointers or buffers, `unchecked` blocks, `defer`, arenas,
   per-frame memory limits, pools, or custom allocators.
 - `NOCTIS_GC_STRESS=1` and `NOCTIS_GC_STATS=1` exist for testing and counting.
-- The default build uses gcc `-O0`. `--opt 2` works and is used for the
-  benchmarks, but the collector has not been tested at `-O2` on every program.
+- The C backend builds with gcc `-O2` by default; `--opt 0-3` overrides it. The
+  LLVM path builds with clang `-O3` by default.
 - The collector is a simple stop-the-world mark-sweep. It does not shrink
   pause times or free abandoned cycles.
 
@@ -38,10 +38,14 @@ more; the sections at the end say where each part is meant to land.
 Built in: printing, `input`, `len`, `int`, `float`, `str`, `assert`, `std.io`,
 `std.fs` (read, write, exists), `std.cli.args`, `std.env.get`,
 `std.time.now_ms`, `std.time.sleep`, `std.random.next`, `std.math` (sqrt,
-floor, ceil, sin, cos, pow, abs).
+floor, ceil, sin, cos, pow, abs, min, max), `std.json` (encode, build an
+object/array string, `has`, `keys`, `get_str`/`get_raw`/`get_i64`/`get_f64`/`get_bool`
+on a flat top-level object), `std.regex` (`is_match`/`find`/`replace`, POSIX
+extended regex), `std.http` (`get`/`post`), `std.mem.live_bytes`/`live_objects`.
 
-Not built in: maps, JSON, HTTP client or server, dates, regex, SQLite, logging,
-paths, game helpers (Vec2/Vec3, input, audio, window, UI).
+Not built in: maps, a JSON DOM/parse tree or nested member lookup, a compiled
+regex handle (the pattern is compiled on every call), text indexing/splitting,
+dates, SQLite, logging, paths, game helpers (Vec2/Vec3, input, audio, window, UI).
 
 ## Interop and platforms
 
@@ -74,14 +78,37 @@ paths, game helpers (Vec2/Vec3, input, audio, window, UI).
 - The docs pages describe 0.1; features from the design are marked as future.
 - The site is rebuilt by hand; it is not deployed by CI on every commit.
 
-## Benchmarks
+## Benchmarks and speed
 
-- Measured against C only. Rust numbers are absent because `rustc` was not
-  installed on the build machine; nothing is estimated.
-- The four tasks are fib, sum, sieve and sieve_prealloc. Blood's larger tasks
-  (regex over a 50 MB log, JSON filter, float parsing, gzip, JPEG decode,
-  WebAssembly size) are not done yet.
-- No three-mode numbers yet, because only the builtin memory mode exists.
+- Our four tasks are fib, sum, sieve and sieve_prealloc. Rust numbers are absent
+  because `rustc` was not installed on the build machine; nothing is estimated.
+- LLVM (`clang -O3`) vs C (`gcc -O2`), 10 runs, min / median in ms: fib 1.12x / 1.25x
+  (LLVM slower), sum 1.06x / 1.10x (LLVM slower), sieve 0.76x / 0.81x (LLVM faster),
+  sieve_prealloc 0.68x / 0.63x (LLVM faster). Ratio = LLVM -O3 / C -O2. Numbers move a few
+  percent between runs on this shared VM.
+  - fib loss: the recursive fib binary is tiny and process startup dominates; compute
+    time is close, and the LLVM binary started about 0.5-1 ms slower than the gcc binary
+    on this VM.
+  - sum loss: the LLVM loop keeps two induction counters and emits two 64-bit multiply
+    magic-divide sequences per unrolled pair; gcc's C loop is slightly tighter. Measured
+    between about 2% and 10% slower across runs.
+- LLVM `-O3` + ThinLTO (`--lto thin`) was measured separately on all four tasks. It
+  built and ran correctly, but it was not faster than plain `-O3` here (all tasks are
+  one module already): fib 11.32 / 15.24 ms, sum 72.78 / 80.19 ms, sieve 12.88 / 15.76 ms,
+  sieve_prealloc 31.81 / 43.94 ms vs `-O3` 11.48 / 14.62, 71.69 / 77.3, 11.29 / 13.43,
+  25.81 / 27.86 ms.
+- Ported Blood task comparison (Blood 0.0.30; sources in `benchmarks/src/ported/`):
+
+  | Task | Noctis C -O2 | Blood --release | Noctis / Blood (min / median) | Why Noctis loses |
+  |---|---|---|---|---|
+  | JSON filter, 3000 keys | 374.28 / 384.14 ms | 3.27 / 3.75 ms | 114.5x / 102.4x | No DOM parser: `keys()` + `get_i64()` rescans the text for every key (about 4.5M key steps) |
+  | Regex search, 2000 lines | 33.94 / 37.85 ms | 3.77 / 3.91 ms | 9.0x / 9.7x | `std.regex.is_match` calls `regcomp`/`regfree` every call; no compiled pattern |
+  | Float parser, 2,000,000 parses | 164.53 / 177.49 ms | 22.22 / 23.10 ms | 7.4x / 7.7x | `float(str)` calls libc `strtod`; Blood uses its fast decimal parser |
+
+  The LLVM backend cannot build these three tasks yet (E160: `std.fs.read`,
+  `std.regex.is_match`, `float`). Rust is absent (no rustc). No three-mode numbers
+  yet, because only the builtin memory mode exists. Full details: `docs/blood-review.md`,
+  `benchmarks/RESULTS.md`, `benchmarks/results.json`.
 
 ## Editions, the LLVM path, and `migrate`
 
@@ -93,15 +120,26 @@ paths, game helpers (Vec2/Vec3, input, audio, window, UI).
   `for x in list`. Structs, classes, enums, methods, `assert`, `fail`, `defer`, `unchecked`,
   `arena`, string indexing, printing a whole list, extern calls, and types outside this list
   give E160 and the build falls back to C.
-- The LLVM path links a small C runtime shim for text and lists. It uses malloc and does not
-  free. The C runtime options (`NOCTIS_GC_STRESS`, `NOCTIS_GC_STATS`, `NOCTIS_TIME_REPORT`,
-  arena) apply to C builds only. `--target c` forces the C backend.
+- Text and list operations are emitted as inline IR (no shim calls); helpers such as
+  `n_str_concat` and `n_list_new` are `alwaysinline` functions in the same module, and string
+  literals are static globals. The C shim in `runtime_llvm.ts` holds only failure exits and
+  `main`, and uses malloc without free. Bounds checks are removed for `for x in list` elements
+  and for `for i in 0..len(xs)` when the body cannot change the list length and does not
+  assign `i`. Checks are not hoisted out of general loops; an unproved index keeps its inline
+  check. `--lto thin` adds `-flto=thin` with `ld.lld`; `--lto off` is the default. The C
+  runtime options (`NOCTIS_GC_STRESS`, `NOCTIS_GC_STATS`, `NOCTIS_TIME_REPORT`, arena) apply
+  to C builds only. `--target c` forces the C backend.
 - LLVM builds were checked with clang 18.1.3 (Ubuntu 24.04) and run in the `llvm-check.yml`
   workflow on ubuntu-latest. That workflow measures the four benchmarks on both backends; the
   table is in `benchmarks/RESULTS.md` under "LLVM backend". In the measured run LLVM was
-  slower on all four benchmarks (see the table for the current numbers). sieve_prealloc is
-  the slowest relative to C because list access goes through runtime helper calls that clang
-  does not inline across the module and the shim.
+  slower on fib (1.12x / 1.25x of C -O2) and sum (1.06x / 1.10x), and faster on sieve
+  (0.76x / 0.81x) and sieve_prealloc (0.68x / 0.63x). ThinLTO was not faster than plain
+  `-O3` on these single-module tasks. Earlier runs before inline IR had LLVM slower on all
+  four.
+- `noctis run` caches the built binary in `.noctis/run-cache/`, keyed by source content,
+  entry, backend, `--opt`, `--lto`, compiler/tool versions and linked files. Measured on this
+  VM: hello 311.8 / 325.9 ms (min / median) cached vs 516.8 / 584.0 ms cold; fib
+  379.2 / 407.4 ms vs 675.0 / 725.2 ms cold. Most of the cached time is Node startup.
 - `noctis migrate FILE` reports features and builtin/stdlib calls. `--to 0.1` lowers
   properties to `get_`/`set_` methods and overloaded operators to `op_add`/... method calls,
   and pins edition 0.1. `--to 0.2` rewrites `fail "text"` to a named failure (marked unsure,
@@ -112,8 +150,8 @@ paths, game helpers (Vec2/Vec3, input, audio, window, UI).
   with a non-literal message cannot be lowered and is listed with its line. `migrate` writes
   `FILE.bak`, runs `check` and `test`, marks unsure spots in the code, and always warns that
   the result may not be trusted as it is.
-- Interfaces with default methods, error values, generics, maps, JSON, dates, regex and
-  the rest of the 0.2 feature list are not implemented yet.
+- Interfaces with default methods, error values, generics, maps, a JSON DOM parser,
+  compiled regex handles, dates and the rest of the 0.2 feature list are not implemented yet.
 
 ## Where this goes next
 
@@ -121,7 +159,8 @@ These are targets, not promises. A feature lands when it works and a real
 program runs it.
 
 - **0.2:** Noctis's own typed IR frontend that lowers through LLVM to machine
-  code, with the C backend kept as fallback. Edition pinning with stability
+  code for more of the language (structs, std calls, `float`/`int` parsing), with the C
+  backend kept as fallback. Edition pinning with stability
   tests, bidirectional `noctis migrate`, wider compatibility, and as many
   builtin features as fit in an experimental release.
 - **Later:** manual memory and `defer`/`unchecked`, custom collectors and

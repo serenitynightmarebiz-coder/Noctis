@@ -1,0 +1,10 @@
+main {
+    let args = std.cli.args()
+    let text = std.fs.read(args[0])
+    let keys = std.json.keys(text)
+    let sum = 0
+    for k in keys {
+        sum += std.json.get_i64(text, k)
+    }
+    print(sum)
+}

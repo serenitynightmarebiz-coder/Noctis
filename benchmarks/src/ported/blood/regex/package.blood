@@ -1,0 +1,5 @@
+Package {
+    name: "regexbench"
+    entry: "regexbench.main"
+    deps: [Dep { name: "regex" }]
+}

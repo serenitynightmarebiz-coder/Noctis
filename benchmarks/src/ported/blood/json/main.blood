@@ -1,0 +1,16 @@
+namespace jsonbench;
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text: str = std.sys.Fs.read_text("/tmp/bench3/json/data.json")?
+    let doc: std.json.Doc = std.json.Doc.parse(text)?
+    let root: std.json.DocNode = doc.root()
+    let it = root.fields()
+    let sum: i64 = 0
+    while it.next(root) is .Some(field) {
+        if field.value.as_i64() is .Some(v) {
+            sum = sum + v
+        }
+    }
+    let line: str = "sum=${sum}\n"
+    let _ = (try std.sys.Stdio.write_out(line)).ok()
+}

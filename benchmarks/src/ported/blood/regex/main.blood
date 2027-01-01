@@ -1,0 +1,23 @@
+namespace regexbench;
+
+pub fn main() needs { std.sys.Stdio } fails { regex.Refused } {
+    let pat: str = "^item [0-9][0-9]* value [0-9][0-9]* z$"
+    let m: regex.Matcher = regex.Matcher.compile(pat, regex.CompileOptions {})?
+    let lines: Vec<str> = []
+    for i in 0..2000u64 {
+        let s: str = if i % 10u64 == 0u64 {
+            "item ${i} value ${i * 3u64} z"
+        } else {
+            "item ${i} value ${i * 3u64} q"
+        }
+        lines.push(s)
+    }
+    let n: u64 = 0u64
+    for s in lines {
+        if regex.is_match(m, s) {
+            n = n + 1u64
+        }
+    }
+    let line: str = "matches=${n}\n"
+    let _ = (try std.sys.Stdio.write_out(line)).ok()
+}

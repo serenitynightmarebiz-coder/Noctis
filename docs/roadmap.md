@@ -15,25 +15,29 @@ run covers it.
 - Properties on structs and classes: `property name: T { get { ... } set(v) { ... } }`,
   read with the `get` accessor and assign with the `set` accessor.
 - Built-ins: `print`, `len`, `str`, `int`, `float`, `assert`, `input`. `std`: `io`, `fs`, `cli`,
-  `env`, `time`, `random`, `math`.
+  `env`, `time`, `random`, `math`, `json` (flat object lookup), `regex` (POSIX ERE), `http`, `mem`.
 - Conservative mark-sweep collector with `NOCTIS_GC_STRESS` and `NOCTIS_GC_STATS`.
 - C interop: `extern "C"` calls, `export` functions, C ABI checks, and C linking. Tests call C
   and export to C.
 - CLI: `new` (cli, game, web templates), `check`, `test`, `build`, `run`, `fmt` (minimal),
   `lint`, `fix`, `doc`, `explain`, `guide`, REPL, version, help.
-- Incremental check cache and dependency-hashed selective test cache in `.noctis/`.
+- Incremental check cache, dependency-hashed selective test cache, and `noctis run` binary
+  cache in `.noctis/`.
 - Browser playground with real WebAssembly compilation, five examples, and a 3 second loop
   guard.
-- Measured benchmarks against C with results on the Benchmarks page. Rust runs only when rustc
-  exists.
+- Measured benchmarks: four tasks on the C and LLVM backends (clang `-O3`, `-O3` + ThinLTO)
+  and three ported Blood tasks compared with Blood 0.0.30 (`benchmarks/RESULTS.md`). Rust runs
+  only when rustc exists. Losses are in `docs/limits.md`.
 - Linux with Node 24 and gcc 13 is tested. macOS and Windows are not tested.
 
 ## Partial or untested
 
 - C++ interop: C++ files can be linked when they expose C ABI symbols, but only C is tested.
-  Blood compatibility is not demonstrated because Blood is not installed here.
-- Standard library: core functions exist, but the larger battery (maps, JSON, HTTP, dates,
-  regex, SQLite, logging, paths, game helpers) is not built.
+  Blood compatibility is not implemented. Blood 0.0.30 was installed in a scratch folder for
+  the speed comparison only; no Blood source or library runs on Noctis.
+- Standard library: core functions exist, including flat `std.json` lookup, `std.regex` (pattern
+  compiled per call), `std.http`, and `std.mem`. Not built: maps, a JSON DOM parser, compiled
+  regex handles, dates, SQLite, logging, paths, game helpers.
 - Memory control: managed heap only. Experts have effects and move checks, not raw pointers,
   arenas, custom collectors, or unchecked blocks.
 - Formatter: trims trailing whitespace and extra blank lines only. It does not re-indent.
@@ -48,8 +52,8 @@ run covers it.
 ## Not started
 
 - Interfaces with default methods, generic classes and functions.
-- Maps, JSON, HTTP client and server, dates, regex, SQLite, logging, paths, CLI helpers, game
-  basics (Vec2, Vec3, input, audio, window, UI).
+- Maps, a JSON DOM parser, a compiled regex handle, HTTP server, dates, SQLite, logging, paths,
+  game basics (Vec2, Vec3, input, audio, window, UI).
 - Managed arenas per frame, scope freeing, custom allocators and collectors, raw pointers and
   unchecked, per-frame memory limits with tests.
 - Optional contracts with `requires` and `ensures`, refinement types, opt-in proofs, property
@@ -61,6 +65,8 @@ run covers it.
 - `noctis bind` for C headers and Rust libraries; unchanged Blood compilation and Blood interop
   with a real Blood install.
 - Packages from git URLs and local folders with a generated package site; no central registry.
+- LLVM backend lowering for structs, std calls (`std.fs`, `std.regex`, `std.json`), and
+  `float`/`int` text parsing; general bounds-check hoisting; ownership/escape analysis.
 - Offline agent skill file, MCP server with check and run tools, LSP, VS Code and Zed extensions.
   (The skill file exists at `skills/noctis/SKILL.md`; the MCP server and editor extensions do
   not.)

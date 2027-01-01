@@ -119,13 +119,48 @@ test("LLVM text covers print, text joins, len, and lists", () => {
   const r = compile(src, { file: "text.noct", target: "llvm" });
   assert.equal(r.ok, true, r.diagnostics.map((d) => d.message).join("; "));
   assert.match(r.llvm, /declare i32 @printf\(ptr, \.\.\.\)/);
-  assert.match(r.llvm, /call ptr @n_str_concat/);
-  assert.match(r.llvm, /getelementptr inbounds \{ i64, ptr \}/);
-  assert.match(r.llvm, /declare i64 @n_str_len\(ptr\)/);
-  assert.match(r.llvm, /call void @n_list_push_i/);
-  assert.match(r.llvm, /call i64 @n_list_len/);
-  assert.match(r.llvm, /call i64 @n_list_get_i/);
+  assert.match(r.llvm, /define internal ptr @n_str_concat\(ptr %a, ptr %b\) #0/);
+  assert.match(r.llvm, /attributes #0 = \{ alwaysinline \}/);
+  assert.match(r.llvm, /getelementptr inbounds \{ i64, i64, i64, ptr \}/);
+  assert.match(r.llvm, /declare void @n_list_oob_fail\(\) #1/);
+  assert.match(r.llvm, /icmp ult i64/);
+  assert.doesNotMatch(r.llvm, /@n_str_lit|@n_str_len|@n_list_len|@n_list_get_i|@n_list_push_i/);
+  assert.doesNotMatch(r.llvm, /call ptr @n_str_lit/);
   assert.match(r.llvm, /define void @"__noctis_main"\(\)/);
+});
+
+test("LLVM removes bounds checks it can prove and keeps the rest", () => {
+  const safe = `main {\n    let xs: [i64] = [1, 2, 3]\n    for i in 0..len(xs) {\n        xs[i] = xs[i] * 2\n    }\n    for x in xs {\n        print(x)\n    }\n}\n`;
+  const rs = compile(safe, { file: "safe.noct", target: "llvm" });
+  assert.equal(rs.ok, true, rs.diagnostics.map((d) => d.message).join("; "));
+  const safeMain = rs.llvm.slice(rs.llvm.indexOf('define void @"__noctis_main"'));
+  assert.doesNotMatch(safeMain, /call void @n_list_oob_fail/, "proved loop needs no bounds check");
+
+  const unsafe = `main {\n    let xs: [i64] = [1, 2, 3]\n    print(xs[1])\n}\n`;
+  const ru = compile(unsafe, { file: "unsafe.noct", target: "llvm" });
+  assert.equal(ru.ok, true, ru.diagnostics.map((d) => d.message).join("; "));
+  const unsafeMain = ru.llvm.slice(ru.llvm.indexOf('define void @"__noctis_main"'));
+  assert.match(unsafeMain, /call void @n_list_oob_fail/, "unknown index keeps its bounds check");
+
+  const mutates = `main {\n    let xs: [i64] = [1, 2, 3]\n    for i in 0..len(xs) {\n        xs.push(0)\n        print(xs[i])\n    }\n}\n`;
+  const rm = compile(mutates, { file: "mut.noct", target: "llvm" });
+  assert.equal(rm.ok, true, rm.diagnostics.map((d) => d.message).join("; "));
+  const mutMain = rm.llvm.slice(rm.llvm.indexOf('define void @"__noctis_main"'));
+  assert.match(mutMain, /call void @n_list_oob_fail/, "a loop body that can grow the list keeps the check");
+});
+
+test("LLVM uses unsigned div/rem only for non-negative loop counters", () => {
+  const pos = `main {\n    let xs: [i64] = []\n    for i in 0..5 {\n        xs.push(i % 2)\n    }\n    print(xs[4])\n}\n`;
+  const rp = compile(pos, { file: "pos.noct", target: "llvm" });
+  assert.equal(rp.ok, true, rp.diagnostics.map((d) => d.message).join("; "));
+  assert.match(rp.llvm, /urem i64/);
+
+  const neg = `main {\n    let a = 0 - 7\n    print(a % 3, a / 2)\n}\n`;
+  const rn = compile(neg, { file: "neg.noct", target: "llvm" });
+  assert.equal(rn.ok, true, rn.diagnostics.map((d) => d.message).join("; "));
+  assert.match(rn.llvm, /srem i64/);
+  assert.match(rn.llvm, /sdiv i64/);
+  assert.doesNotMatch(rn.llvm, /urem i64|udiv i64/);
 });
 
 test("build reports the backend and falls back to C when LLVM tools are missing", () => {

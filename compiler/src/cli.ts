@@ -1,5 +1,5 @@
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -407,7 +407,13 @@ function findLlvmTool(): { clang: string | null; llc: string | null } {
   return { clang: ok("clang") ? "clang" : null, llc: ok("llc") ? "llc" : null };
 }
 
-function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt: number): { ok: boolean; error: string; tool: string } {
+function toolVersion(cmd: string): string {
+  const r = spawnSync(cmd, ["--version"], { encoding: "utf8" });
+  if (r.status !== 0) return "unknown";
+  return (r.stdout || r.stderr || "").split("\n")[0].trim();
+}
+
+function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt: number, lto: "off" | "thin" = "off"): { ok: boolean; error: string; tool: string } {
   const tools = findLlvmTool();
   const dir = mkdtempSync(join(tmpdir(), "noctis-llvm-"));
   try {
@@ -415,20 +421,24 @@ function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt:
     const rtPath = join(dir, "runtime_llvm.c");
     writeFileSync(llPath, llSrc);
     writeFileSync(rtPath, LLVM_RUNTIME_C);
+    // Only link libm when the module declares an extern function (user `extern fn`).
+    const libm = /\ndeclare\s+[^\n]*@"/.test(llSrc) ? ["-lm"] : [];
     if (tools.clang) {
+      const ltoArgs = lto === "thin" ? ["-flto=thin", "-fuse-ld=lld"] : [];
       const r = spawnSync(
         tools.clang,
-        ["-x", "ir", llPath, "-x", "c", rtPath, `-O${opt}`, ...linkFiles, "-o", outPath, "-lm"],
+        ["-x", "ir", llPath, "-x", "c", rtPath, `-O${opt}`, ...ltoArgs, ...linkFiles, "-o", outPath, ...libm],
         { encoding: "utf8" },
       );
       if (r.status !== 0) return { ok: false, error: (r.stderr || "clang failed").trim(), tool: "clang" };
       return { ok: true, error: "", tool: "clang" };
     }
     if (tools.llc) {
+      if (lto === "thin") return { ok: false, error: "ThinLTO needs clang and ld.lld.", tool: "llc" };
       const objPath = join(dir, "module.o");
       const r1 = spawnSync(tools.llc, ["-filetype=obj", `-O${opt}`, llPath, "-o", objPath], { encoding: "utf8" });
       if (r1.status !== 0) return { ok: false, error: (r1.stderr || "llc failed").trim(), tool: "llc" };
-      const r2 = spawnSync("gcc", [objPath, rtPath, `-O${opt}`, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      const r2 = spawnSync("gcc", [objPath, rtPath, `-O${opt}`, ...linkFiles, "-o", outPath, ...libm], { encoding: "utf8" });
       if (r2.status !== 0) return { ok: false, error: (r2.stderr || "gcc failed").trim(), tool: "llc" };
       return { ok: true, error: "", tool: "llc" };
     }
@@ -445,7 +455,8 @@ function buildOrRun(args: string[], runAfter: boolean): number {
   let testMode = false;
   let lib = false;
   let json = false;
-  let opt = 2;
+  let opt: number | null = null;
+  let lto: "off" | "thin" = "off";
   const linkFiles: string[] = [];
   const positional: string[] = [];
   const programArgs: string[] = [];
@@ -472,6 +483,12 @@ function buildOrRun(args: string[], runAfter: boolean): number {
       const v = args[++i] ?? "";
       if (!["0", "1", "2", "3"].includes(v)) { process.stderr.write(`${CLI_NAME}: --opt takes 0, 1, 2, or 3\n`); return 2; }
       opt = Number(v);
+      continue;
+    }
+    if (a === "--lto") {
+      const v = args[++i] ?? "";
+      if (v !== "off" && v !== "thin") { process.stderr.write(`${CLI_NAME}: --lto must be off or thin\n`); return 2; }
+      lto = v;
       continue;
     }
     if (a === "--lib") { lib = true; continue; }
@@ -555,6 +572,37 @@ function buildOrRun(args: string[], runAfter: boolean): number {
     return 1;
   }
 
+  // Defaults: C path uses gcc -O2; LLVM path uses clang -O3. --opt overrides both.
+  const cOpt = opt ?? 2;
+  const llvmOpt = opt ?? 3;
+  const useLlvm = target === "llvm" ? lower.ok : target !== "c" && llvmAvailable && lower.ok && !testMode && !lib;
+
+  // `noctis run` keeps built binaries in .noctis/run-cache, keyed by source content,
+  // flags, backend and compiler version. A hit runs the cached binary directly.
+  let runCachePath: string | null = null;
+  if (runAfter) {
+    try {
+      const llvmToolName = findLlvmTool().clang ?? "llc";
+      const tool = useLlvm
+        ? `${llvmToolName} ${toolVersion(llvmToolName)}; gcc ${toolVersion("gcc")}`
+        : `gcc ${toolVersion("gcc")}`;
+      const flags = useLlvm ? `llvm|opt=${llvmOpt}|lto=${lto}` : `c|opt=${cOpt}`;
+      const links = linkFiles.map((f) => {
+        const abs = resolve(f);
+        return `${abs}\0${existsSync(abs) ? sha256(readFileSync(abs).toString("base64")) : "missing"}`;
+      });
+      const key = sha256([`noctis ${VERSION}`, projectHash(project), project.entry, flags, tool, ...links].join("\0"));
+      const cached = join(process.cwd(), ".noctis", "run-cache", key);
+      if (existsSync(cached)) {
+        const r = spawnSync(cached, programArgs, { stdio: "inherit", env: process.env });
+        return r.status ?? 1;
+      }
+      runCachePath = cached;
+    } catch {
+      runCachePath = null;
+    }
+  }
+
   let tempDir: string | null = null;
   let dest = out;
   if (runAfter) {
@@ -565,15 +613,21 @@ function buildOrRun(args: string[], runAfter: boolean): number {
   }
   if (dest.includes("/") || dest.includes("\\")) mkdirSync(dirname(dest), { recursive: true });
 
-  const useLlvm = target === "llvm" ? lower.ok : target !== "c" && llvmAvailable && lower.ok && !testMode && !lib;
   if (useLlvm) {
-    const lb = buildWithLlvm(lower.ll, dest, linkFiles, opt);
+    const lb = buildWithLlvm(lower.ll, dest, linkFiles, llvmOpt, lto);
     if (!lb.ok) {
       if (tempDir) rmSync(tempDir, { recursive: true, force: true });
       process.stderr.write(`${CLI_NAME}: ${lb.error}\n`);
       return 1;
     }
     if (runAfter) {
+      if (runCachePath) {
+        try {
+          mkdirSync(dirname(runCachePath), { recursive: true });
+          renameSync(dest, runCachePath);
+          dest = runCachePath;
+        } catch { /* cache is best effort; run the temp binary */ }
+      }
       const r = spawnSync(dest, programArgs, { stdio: "inherit", env: process.env });
       if (tempDir) rmSync(tempDir, { recursive: true, force: true });
       return r.status ?? 1;
@@ -596,13 +650,20 @@ function buildOrRun(args: string[], runAfter: boolean): number {
     else printDiags(all);
     return 1;
   }
-  const built = buildNative(cgen.code, dest, linkFiles, opt);
+  const built = buildNative(cgen.code, dest, linkFiles, cOpt);
   if (!built.ok) {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     process.stderr.write(`${CLI_NAME}: ${built.error}\n`);
     return 1;
   }
   if (runAfter) {
+    if (runCachePath) {
+      try {
+        mkdirSync(dirname(runCachePath), { recursive: true });
+        renameSync(dest, runCachePath);
+        dest = runCachePath;
+      } catch { /* cache is best effort; run the temp binary */ }
+    }
     const r = spawnSync(dest, programArgs, { stdio: "inherit", env: process.env });
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     return r.status ?? 1;
@@ -1097,7 +1158,7 @@ usage: ${CLI_NAME} <command> [options]
   new <name> [--template cli|game|web]   create a project
   check [files] [--json] [--lint]        check code; reuses .noctis/cache.json
   test [files] [--json] [--force]        run tests; skips tests that cannot have changed
-  build <file> [-o out] [--emit c|llvm|ir] [--target c|wasm|llvm] [--opt 0-3] [--lib] [--link file.c]
+  build <file> [-o out] [--emit c|llvm|ir] [--target c|wasm|llvm] [--opt 0-3] [--lto off|thin] [--lib] [--link file.c]
   run <file> [-- args...]                build and run
   fmt [files] [--check]                  trim trailing spaces and extra blank lines
   lint [files] [--json]                  check and report unused variables

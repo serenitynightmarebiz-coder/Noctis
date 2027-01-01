@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { compile } from "../dist/index.mjs";
@@ -559,5 +559,38 @@ test("edition 0.1 stability programs compile and run", () => {
     const r = cli(["run", join(dir, name)], { cwd: dir });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, expected);
+  }
+});
+
+test("run caches the built binary by source, flags, and compiler version", () => {
+  const dir = tmp();
+  try {
+    const p = write(dir, "main.noct", `main {\n    print("one")\n}\n`);
+    const r1 = cli(["run", p, "--target", "c"], { cwd: dir });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(r1.stdout, "one\n");
+    const cacheDir = join(dir, ".noctis", "run-cache");
+    const keys1 = readdirSync(cacheDir);
+    assert.equal(keys1.length, 1);
+    const bin = join(cacheDir, keys1[0]);
+    // Prove reuse: replace the cached binary with a marker script.
+    writeFileSync(bin, `#!/bin/sh\necho cached-hit "$@"\n`);
+    chmodSync(bin, 0o755);
+    const r2 = cli(["run", p, "--target", "c", "--", "a", "b"], { cwd: dir });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(r2.stdout, "cached-hit a b\n");
+    // Source change builds a new entry.
+    writeFileSync(p, `main {\n    print("two")\n}\n`);
+    const r3 = cli(["run", p, "--target", "c"], { cwd: dir });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(r3.stdout, "two\n");
+    assert.equal(readdirSync(cacheDir).length, 2);
+    // Different flags build a new entry.
+    const r4 = cli(["run", p, "--target", "c", "--opt", "1"], { cwd: dir });
+    assert.equal(r4.status, 0, r4.stderr);
+    assert.equal(r4.stdout, "two\n");
+    assert.equal(readdirSync(cacheDir).length, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

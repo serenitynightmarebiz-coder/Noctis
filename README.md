@@ -63,7 +63,7 @@ noctis test
 Setup and test commands:
 
 ```sh
-npm test                       # build compiler, then 35 compiler tests (last run: 35 pass, 0 fail)
+npm test                       # build compiler, then 58 tests (last run without clang: 55 pass, 3 skipped; with clang: 58 pass, 0 fail)
 node benchmarks/run.mjs        # rebuild and measure fib, sum, sieve (writes benchmarks/results.json)
 ```
 
@@ -106,17 +106,17 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | Effects: `Console`, `FileSystem`, `Env`, `Clock`, `Random` | Checked on `fn`; `needs` added by `noctis fix` |
 | `fails` sets and `move`/`const` checks | Checked; a `fail` stops the program (no error values yet) |
 | Memory | Managed heap with a conservative mark-sweep collector; no manual control yet |
-| Built-ins | `print`/`println`, `len`, `str`, `int`, `float`, `assert`, `input`, `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.random`, `std.math` |
+| Built-ins | `print`/`println`, `len`, `str`, `int`, `float`, `assert`, `input`, `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.random`, `std.math`, `std.json` (flat object lookup), `std.regex` (POSIX ERE), `std.http`, `std.mem` |
 | C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link`; C only, C++ untested |
-| CLI | `new`, `check`, `test`, `build` (`--emit c\|llvm\|ir`, `--target c\|wasm\|llvm`), `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (feature report; `--to 0.1\|0.2` rewrites) |
+| CLI | `new`, `check`, `test`, `build` (`--emit c\|llvm\|ir`, `--target c\|wasm\|llvm`, `--opt 0-3`, `--lto off\|thin`), `run` (binary cache in `.noctis/run-cache/`), `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (feature report; `--to 0.1\|0.2` rewrites) |
 | Editions | Works: `edition 0.1` or `edition 0.2` directive; E170 for future editions; W010 deprecation warning; stability programs in `compiler/test/stability/` |
 | Migration | Works between editions 0.1 and 0.2: report features; `--to 0.1` lowers properties and operators; `--to 0.2` rewrites `fail "text"` to a named failure (marked unsure); backup, then `check` and `test`; warns the result may differ |
-| Typed IR and LLVM path | Experimental: typed IR and LLVM IR for scalars, text, `print`/`println`, `len`, joins and lists; `--emit ir`, `--emit llvm`, `--target c\|llvm`; builds and runs with clang (CI `llvm-check.yml`); other features give E160 and fall back to C |
+| Typed IR and LLVM path | Experimental: typed IR and LLVM IR for scalars, text, `print`/`println`, `len`, joins and lists; inline IR text/list ops, `alwaysinline` same-module helpers, bounds checks removed for proven loops; clang `-O3` default, `--opt 2\|3`, `--lto thin`; `--emit ir`, `--emit llvm`, `--target c\|llvm`; CI `llvm-check.yml`; other features give E160 and fall back to C |
 | Incremental check and selective tests | Works; caches in `.noctis/` |
 | WebAssembly backend and playground | Works for a subset; see the Playground docs page |
-| Benchmarks | Measured against C and the LLVM path (`benchmarks/RESULTS.md`, "LLVM backend" section); Rust is not measured (no rustc) |
+| Benchmarks | Measured against C, the LLVM path (`-O2`, `-O3`, `-O3` + ThinLTO) and Blood 0.0.30 on three ported Blood tasks (`benchmarks/RESULTS.md`); Rust is not measured (no rustc); losses are listed in `docs/limits.md` |
 | Website | Astryx + Vite; home, docs with URLs, playground, install, benchmarks, roadmap |
-| Not in 0.1 | Interfaces with default methods, generics, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
+| Not in 0.1 | Interfaces with default methods, generics, maps, a JSON DOM parser, compiled regex handles, dates, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
 
 ## Documentation
 
@@ -126,6 +126,7 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 - [`docs/spec.md`](docs/spec.md): the language rules.
 - [`docs/architecture.md`](docs/architecture.md): the compiler, backends and caches.
 - [`docs/roadmap.md`](docs/roadmap.md): working, partial and planned features.
+- [`docs/blood-review.md`](docs/blood-review.md): what Blood does for speed (source citations), what Noctis copied, and measured comparisons.
 
 `docs/roadmap.md` and the site Roadmap page list the full working, partial, and planned sets.
 `docs/spec.md` holds the language rules; `docs/architecture.md` explains the compiler and caches.
@@ -136,8 +137,8 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 noctis new <name> [--template cli|game|web]
 noctis check [files] [--json] [--lint] [--no-cache]
 noctis test [files] [--json] [--force] [--no-cache]
-noctis build <file> [-o out] [--emit c] [--target c|wasm] [--opt 0-3] [--lib] [--link file.c]
-noctis run <file> [-- args...]
+noctis build <file> [-o out] [--emit c|llvm|ir] [--target c|wasm|llvm] [--opt 0-3] [--lto off|thin] [--lib] [--link file.c]
+noctis run <file> [-- args...]        # cached under .noctis/run-cache/
 noctis fmt [files] [--check]
 noctis lint [files]
 noctis fix [files]
@@ -158,23 +159,18 @@ Measured on 2027-01-01 with Node v24.22.1 and gcc 13.3.0, x86 Linux, no rustc in
 Wall-clock milliseconds per whole process; one warm-up run is not counted. Full method and raw
 timings are in `benchmarks/RESULTS.md` and `benchmarks/results.json`.
 
-| Benchmark | Noctis min / median ms | C min / median ms | Rust | Noctis / C | Output |
+LLVM (`--target llvm`, clang 18.1.3, `--opt 3` default) vs the C backend (`--target c`, gcc 13.3.0, `--opt 2` default), 10 runs, external wall clock, best / median ms:
+
+| Benchmark | LLVM -O3 | LLVM -O3 + ThinLTO | C -O2 | LLVM -O3 / C -O2 (min / median) | Output |
 |---|---|---|---|---|---|
-| fib | 11.2 / 12.35 | 11.39 / 11.89 | not run | 0.98x | `832040` |
-| sum | 73.22 / 79.22 | 79.19 / 86.84 | not run | 0.92x | `3749999775000003` |
-| sieve | 38.5 / 42.91 | 15.5 / 16 | not run | 2.48x | `78498` |
+| fib | 11.48 / 14.62 | 11.32 / 15.24 | 10.22 / 11.74 | 1.12x / 1.25x (LLVM slower) | `832040` |
+| sum | 71.69 / 77.3 | 72.78 / 80.19 | 67.34 / 70.3 | 1.06x / 1.10x (LLVM slower) | `3749999775000003` |
+| sieve | 11.29 / 13.43 | 12.88 / 15.76 | 14.76 / 16.56 | 0.76x / 0.81x (LLVM faster) | `78498` |
+| sieve_prealloc | 25.81 / 27.86 | 31.81 / 43.94 | 37.68 / 44.42 | 0.68x / 0.63x (LLVM faster) | `78498` |
 
-Both the Noctis and C rows compile with gcc -O2 (`noctis build --opt 2`). Noctis writes C, so this
-measures generated C plus the small runtime, not a separate machine-code generator. fib and sum
-are within run-to-run noise of C. The sieve is slower because Noctis uses a growable,
-garbage-collected list of bools while C uses one malloc'd byte array.
+Full table with `-O2` and C `-O3`, the older C-backend vs hand-written C table, and the ported Blood task comparison (JSON filter, regex search, float parser) are in `benchmarks/RESULTS.md`. Blood 0.0.30 is faster on all three ported tasks (roughly 114x on JSON, 9x on regex, 7x on float); the reasons and ratios are in `docs/limits.md`, and the Blood source review with file and line citations is in `docs/blood-review.md`.
 
-A second table in `benchmarks/RESULTS.md` under "LLVM backend" compares `--target llvm` with
-`--target c` on the same machine (clang 18.1.3). In that run LLVM was slower on all four
-benchmarks. Repeat `compiler/test/llvm.test.mjs` with clang installed to measure your machine.
-
-The command line tool builds native programs at `-O0` by default so the conservative collector
-can scan the stack safely. `--opt 2` is for allocation-light programs and benchmarks.
+Noctis C builds use gcc `-O2` by default and LLVM builds use clang `-O3` by default; `--opt 0-3` overrides both. `noctis run` keeps built binaries in `.noctis/run-cache/`, keyed by source content, flags, and compiler version; on this VM hello went from 516.8 / 584.0 ms cold to 311.8 / 325.9 ms cached (min / median).
 
 Incremental check and selective tests were timed once in `examples/project` on the same machine:
 
@@ -235,13 +231,19 @@ scripts/            Compiler build, WASM smoke test, install.sh
 
 - 0.1 checks many things but lacks the larger design: no interfaces, generics, error values,
   manual memory control, contracts, or standard library batteries beyond the list above.
-- The collector is conservative over the C stack and runs at `-O0` by default. `--opt 2` is
-  exercised only by the sieve benchmark.
+- The collector is conservative over the C stack and is used by the C backend; builds use
+  gcc `-O2` by default.
 - The WebAssembly backend is a separate code path and supports a subset (`print`, numbers, bools,
   text values, control flow, calls). Classes, structs, lists, and text joins are not in it.
 - The LLVM path covers scalars, text and lists only; structs, classes, enums, methods, `assert`,
-  `fail`, and the rest give E160. Its runtime shim uses malloc and does not free. The GC options
-  apply to C builds only.
+  `fail`, `std.*` calls, `float`/`int` parsing, and the rest give E160. Its runtime shim holds only
+  failure exits and `main`; heap memory uses malloc and does not free. Bounds checks are removed
+  only for proven loops   (no general hoisting). The GC options apply to C builds only. See `docs/blood-review.md` for
+  what was copied from Blood and why.
+- Speed vs Blood: on three ported Blood tasks Noctis loses by about 114x (JSON filter), 9x
+  (regex search) and 7x (float parser), mostly for missing library and backend features. On our
+  four tasks LLVM loses to C on fib and sum, and wins on sieve and sieve_prealloc; details in
+  `docs/limits.md`.
 - Rust benchmarks do not run without rustc. Blood compatibility and C++ linking are not tested.
 - `fmt` only trims whitespace; the REPL does not keep variables between lines.
 - `migrate` lowers properties and operators down to edition 0.1 and rewrites string `fail` up
