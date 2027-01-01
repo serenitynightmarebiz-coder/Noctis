@@ -288,7 +288,7 @@ subset. Use the native build for the full language.
 15. Limits in 0.1
 -----------------
 
-No interfaces or default methods, no operator overloading, no generics, no
+No interfaces or default methods, no generics, no
 namespaces or traits, no packages from git yet (relative imports work), no
 LSP, debugger, profiler, bind generator, game targets, Android, iOS, or
 editor extensions. See docs/roadmap.md.

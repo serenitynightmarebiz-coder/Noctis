@@ -808,7 +808,8 @@ const EXPLAIN: Record<string, { title: string; body: string }> = {
   E070: { title: "A value of this type cannot be printed.", body: "Example: `print(dog)` where `dog` is a class value.\nFix: print its fields, such as `print(dog.name)`." },
   E090: { title: "This feature is not in the browser playground subset.", body: "The playground compiles to WebAssembly and keeps a small core: numbers, text values, print, control flow, and functions.\nFix: run the program with the native compiler: `noctis run file.noct`." },
   E095: { title: "A type cannot cross the C boundary.", body: "Example: `export fn greet(name: str) -> void`.\nFix: use `cstr` in extern and export signatures. A `str` call argument converts to `cstr` automatically." },
-  E097: { title: "Operator overloading is not part of Noctis 0.1.", body: "Example: `operator +` inside a class.\nFix: write a named method such as `add`." },
+  E097: { title: "An operator token is not supported.", body: "Example: `operator << (other: T) -> T`.\nFix: supported operators: + - * / % == != < <= > >=." },
+  E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
   E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
   W001: { title: "A local variable is never used.", body: "Reported by `noctis lint`.\nFix: remove the variable, or use it. Names that start with `_` are ignored." },
 };

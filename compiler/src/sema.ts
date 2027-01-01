@@ -1,10 +1,13 @@
 import {
   diag, Diagnostic, Loc, Program, TopDecl, FuncDecl, Param, Block, Stmt, Expr, Ty,
   StructDecl, ClassDecl, TestDecl, EnumDecl, Call, Member, Ident, FieldDecl,
-  tyIsList, tyListElem,
+  tyIsList, tyListElem, PropDecl, PropInfo,
 } from "./types.ts";
 
 export const UNKNOWN = "?";
+
+const BINARY_OPS = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
+const DUMMY_LOC: Loc = { line: 0, col: 0, endCol: 0 };
 
 export type CallRes =
   | { kind: "func"; name: string }
@@ -16,6 +19,7 @@ export type CallRes =
 
 export type MemberRes =
   | { kind: "field"; owner: string; field: string; ownerKind: "class" | "struct" }
+  | { kind: "prop"; owner: string; prop: string; ownerKind: "class" | "struct" }
   | { kind: "lenProp" }
   | { kind: "enumVariant"; index: number }
   | { kind: "ns"; path: string };
@@ -58,6 +62,7 @@ export interface StructInfo {
   fieldMap: Map<string, FieldInfo>;
   methods: Map<string, MethodInfo>;
   methodOrder: string[];
+  props: Map<string, PropInfo>;
 }
 
 export interface ClassInfo {
@@ -68,6 +73,7 @@ export interface ClassInfo {
   methods: Map<string, MethodInfo>;
   vtableOrder: string[];
   ctorOwn: MethodInfo | null;
+  props: Map<string, PropInfo>;
 }
 
 export interface EnumInfo {
@@ -192,6 +198,7 @@ function typeName(t: Ty): string {
 }
 
 export class Sema {
+  private skipPropHasGetCheck = false;
   diags: Diagnostic[] = [];
   funcs = new Map<string, FuncInfo>();
   structs = new Map<string, StructInfo>();
@@ -210,7 +217,7 @@ export class Sema {
   private cur: FnState | null = null;
   private scopes: Map<string, VarInfo>[] = [];
   private declared: { name: string; v: VarInfo }[] = [];
-  private classDrafts = new Map<string, { decl: ClassDecl; ownFields: FieldInfo[]; ownMethods: MethodInfo[]; ownCtor: MethodInfo | null }>();
+  private classDrafts = new Map<string, { decl: ClassDecl; ownFields: FieldInfo[]; ownMethods: MethodInfo[]; ownCtor: MethodInfo | null; props: Map<string, PropInfo> }>();
   private methodWork: { kind: "class" | "struct"; owner: string; info: MethodInfo }[] = [];
   private tests: TestDecl[] = [];
   private inUnchecked = 0;
@@ -283,6 +290,107 @@ export class Sema {
     };
   }
 
+  private checkOperatorMethod(m: FuncDecl, owner: string): boolean {
+    if (!m.name.startsWith("operator")) return true;
+    const op = m.name.slice(8);
+    if (!BINARY_OPS.includes(op)) {
+      this.regError("E097", `Noctis does not support the operator \`${op}\` on a type.`, m.loc, "Supported operators: + - * / % == != < <= > >=");
+      return false;
+    }
+    const operandParams = m.params.slice(1);
+    if (operandParams.length !== 1) {
+      this.regError("E150", `The operator \`${op}\` in \`${owner}\` needs exactly one operand parameter.`, m.loc, "Write `operator + (other: T) -> R { ... }`.");
+      return false;
+    }
+    if (!operandParams[0]!.ty) {
+      this.regError("E150", `The operator \`${op}\` needs a typed operand.`, operandParams[0]!.loc, "Add a type to the operand, for example `(other: T)`.");
+      return false;
+    }
+    return true;
+  }
+
+  findOperator(op: string, lt: Ty, rt: Ty, loc?: Loc): MethodInfo | null {
+    const info = this.lookupOperator(op, lt, rt);
+    if (!info) return null;
+    const operandTy = info.params[0];
+    if (rt !== UNKNOWN && operandTy && !this.compatible(operandTy, rt)) {
+      this.error("E150", "The operand of `" + op + "` must be of type `" + typeName(operandTy) + "`.", loc ?? DUMMY_LOC, "Fix the operand or the operator signature.");
+      return null;
+    }
+    return info;
+  }
+
+  lookupOperator(op: string, lt: Ty, rt: Ty): MethodInfo | null {
+    if (!BINARY_OPS.includes(op)) return null;
+    if (!(this.structs.has(lt) || this.classes.has(lt))) return null;
+    const name = "operator" + op;
+    return this.structs.get(lt)?.methods.get(name) ?? this.classes.get(lt)?.methods.get(name) ?? null;
+  }
+
+  private accessorDecl(
+    p: PropDecl,
+    owner: string,
+    kind: "get" | "set",
+    ty: Ty,
+    isGet: boolean,
+    valueName?: string,
+  ): FuncDecl {
+    const params: Param[] = [{ name: "self", ty: owner, isMut: false, isMove: false, loc: p.loc }];
+    if (!isGet) params.push({ name: valueName ?? "value", ty, isMut: false, isMove: false, loc: p.loc });
+    return {
+      kind: "func",
+      name: `${kind}_${p.name}`,
+      params,
+      returnType: isGet ? ty : null,
+      needs: [],
+      fails: [],
+      body: isGet ? p.getBody! : p.setBody!,
+      loc: p.loc,
+      isPublic: false,
+      isExport: false,
+      isExtern: false,
+      strict: true,
+      isMethod: true,
+      owner,
+      ownerParam: owner,
+    };
+  }
+
+  private collectProps(
+    decl: { name: string; properties?: PropDecl[] },
+    kind: "struct" | "class",
+    add: (key: string, m: MethodInfo) => void,
+  ): Map<string, PropInfo> {
+    const props = new Map<string, PropInfo>();
+    for (const p of decl.properties ?? []) {
+      if (!p.hasGet && !p.setBody) {
+        this.regError("E021", "The property `" + p.name + "` has no get or set block.", p.loc, "Add `get { ... }` and/or `set(value) { ... }`.");
+        continue;
+      }
+      if (!p.ty || p.ty === UNKNOWN) {
+        this.regError("E150", "The property `" + p.name + "` needs a type.", p.loc, "Write `property name: T { ... }`.");
+        continue;
+      }
+      const info: PropInfo = { name: p.name, ty: p.ty, hasGet: !!p.hasGet, hasSet: !!p.setBody, getMethod: null, setMethod: null };
+      if (p.hasGet) {
+        const d = this.accessorDecl(p, decl.name, "get", p.ty, true);
+        const m = this.makeMethod(d, decl.name, kind);
+        info.getMethod = `get_${p.name}`;
+        this.methodWork.push({ kind, owner: decl.name, info: m });
+        add(info.getMethod, m);
+      }
+      if (p.setBody) {
+        const d = this.accessorDecl(p, decl.name, "set", p.ty, false, p.setParam ?? "value");
+        const m = this.makeMethod(d, decl.name, kind);
+        info.setMethod = `set_${p.name}`;
+        this.methodWork.push({ kind, owner: decl.name, info: m });
+        add(info.setMethod, m);
+      }
+      props.set(p.name, info);
+    }
+    return props;
+  }
+
   private register(program: Program): void {
     const takeName = (name: string, loc: Loc, what: string): boolean => {
       if (this.funcs.has(name) || this.structs.has(name) || this.classes.has(name) || this.enums.has(name)) {
@@ -330,11 +438,15 @@ export class Sema {
         for (const m of d.methods) {
           if (m.name === "new") { this.regError("E032", `A struct does not have a constructor.`, m.loc, `Use a value literal, for example \`${d.name} { ... }\`.`); continue; }
           if (methods.has(m.name)) { this.regError("E021", `The struct \`${d.name}\` has two methods named \`${m.name}\`.`, m.loc, "Rename one method."); continue; }
+          if (!this.checkOperatorMethod(m, d.name)) continue;
           const info = this.makeMethod(m, d.name, "struct");
           methods.set(m.name, info); methodOrder.push(m.name);
           this.methodWork.push({ kind: "struct", owner: d.name, info });
         }
-        this.structs.set(d.name, { decl: d, fields, fieldMap, methods, methodOrder });
+        const props = this.collectProps(d, "struct", (key, m) => {
+          methods.set(key, m); methodOrder.push(key);
+        });
+        this.structs.set(d.name, { decl: d, fields, fieldMap, methods, methodOrder, props });
         continue;
       }
       if (d.kind === "class") {
@@ -352,11 +464,15 @@ export class Sema {
         for (const m of d.methods) {
           if (seenM.has(m.name)) { this.regError("E021", `The class \`${d.name}\` has two methods named \`${m.name}\`.`, m.loc, "Rename one method."); continue; }
           seenM.add(m.name);
+          if (!this.checkOperatorMethod(m, d.name)) continue;
           const info = this.makeMethod(m, d.name, "class");
           if (m.name === "new") { ownCtor = info; this.methodWork.push({ kind: "class", owner: d.name, info }); }
           else { ownMethods.push(info); this.methodWork.push({ kind: "class", owner: d.name, info }); }
         }
-        this.classDrafts.set(d.name, { decl: d, ownFields, ownMethods, ownCtor });
+        const props = this.collectProps(d, "class", (key, m) => {
+          ownMethods.push(m);
+        });
+        this.classDrafts.set(d.name, { decl: d, ownFields, ownMethods, ownCtor, props });
       }
     }
     for (const name of this.classDrafts.keys()) this.resolveClass(name, []);
@@ -394,7 +510,7 @@ export class Sema {
     }
     const info: ClassInfo = {
       decl: draft.decl, parent: parentInfo ? parentInfo.decl.name : null, fields, fieldMap,
-      methods, vtableOrder, ctorOwn: draft.ownCtor,
+      methods, vtableOrder, ctorOwn: draft.ownCtor, props: draft.props,
     };
     this.classes.set(name, info);
     return info;
@@ -676,7 +792,9 @@ export class Sema {
           this.exprTy.set(t, tt);
           this.identRes.set(t, { kind: "local", ty: tt, name: t.name });
         } else {
+          this.skipPropHasGetCheck = true;
           tt = this.inferExpr(t);
+          this.skipPropHasGetCheck = false;
         }
         if (s.op === "+=") {
           if (tt === "str") {
@@ -692,6 +810,15 @@ export class Sema {
           if (s.op === "%=" && tt === "f64") this.error("E030", "The operator `%=` works on whole numbers only.", s.loc, "Use `int()` on the values first.");
         } else {
           this.expectType(vt, tt, s.value.loc, "this assignment", s.value);
+        }
+        if (t.kind === "member") {
+          const res = this.memberRes.get(t);
+          if (res?.kind === "prop") {
+            const info = (this.classes.get(res.owner) ?? this.structs.get(res.owner))?.props.get(res.prop);
+            if (s.op === "=" && !info?.hasSet) {
+              this.error("E150", "The property `" + res.prop + "` has no set block.", t.loc, "Add `set(value) { ... }` to allow assignment.");
+            }
+          }
         }
         if (t.kind === "ident") {
           const v = this.lookup(t.name);
@@ -979,6 +1106,15 @@ export class Sema {
         }
         const ownerInfo = this.classes.get(ot) ?? this.structs.get(ot);
         if (ownerInfo) {
+          const prop = ownerInfo.props.get(e.name);
+          if (prop) {
+            if (!prop.hasGet && !this.skipPropHasGetCheck) {
+              this.error("E150", "The property `" + e.name + "` has no get block.", e.loc, "Add `get { ... }` to allow reading it.");
+            }
+            this.memberRes.set(e, { kind: "prop", owner: ot, prop: e.name, ownerKind: this.classes.has(ot) ? "class" : "struct" });
+            ty = prop.ty;
+            break;
+          }
           const f = ownerInfo.fieldMap.get(e.name);
           if (f) {
             this.memberRes.set(e, { kind: "field", owner: ot, field: e.name, ownerKind: this.classes.has(ot) ? "class" : "struct" });
@@ -1100,6 +1236,12 @@ export class Sema {
     const op = e.op;
     const num = (t: Ty) => t === "i64" || t === "f64";
     const unk = a === UNKNOWN || b === UNKNOWN;
+    if (!unk && (this.structs.has(a) || this.classes.has(a))) {
+      if (this.lookupOperator(op, a, b)) {
+        const m = this.findOperator(op, a, b, e.loc);
+        if (m) return m.returnType;
+      }
+    }
     if (op === "+") {
       if (a === "str" || b === "str") {
         const ok = (t: Ty) => t === "str" || t === "i64" || t === "f64" || t === "bool" || t === UNKNOWN || t === "cstr";

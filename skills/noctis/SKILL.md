@@ -49,8 +49,8 @@ fn greet(name: str) -> void needs Console {
 - Imports: `import "other.noct"` relative to the file. No namespaces.
 - C interop: `extern "C" fn c_fn(a: i64) -> i64` with no body, link with `--link helper.c`.
   Only `i64`, `f64`, `bool`, `cstr`, `void` cross the boundary; `str` converts to `cstr`.
-- Do not use interfaces, generics, operator overloading, properties, maps, JSON, HTTP, regex,
-  SQLite, or game helpers. They are not in 0.1.
+- Do not use interfaces, generics, maps, JSON, HTTP, regex, SQLite, or game helpers.
+  They are not in 0.1.
 
 ## Common diagnostics
 
@@ -66,7 +66,8 @@ fn greet(name: str) -> void needs Console {
 | E060/E061 | Missing import or import cycle | Fix the path or break the cycle |
 | E090 | Outside the WebAssembly playground subset | Run with the native compiler |
 | E095 | Bad C ABI type | Use `i64`, `f64`, `bool`, `cstr`, or `void` |
-| E097/E098 | Unsupported declaration | This feature is not in 0.1 |
+| E097/E098 | Unsupported operator token or unsupported keyword | This feature is not in 0.1 |
+| E150 | Operator or property has the wrong shape | A binary operator needs one typed operand; a property needs a get for reading and a set for assignment |
 
 `noctis explain <code>` prints details and an example.
 

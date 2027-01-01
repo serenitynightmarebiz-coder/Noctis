@@ -61,6 +61,7 @@ const INCLUDES = [
   "Native builds through C and gcc. Call C with `extern \"C\"` and export functions to C through the C ABI.",
   "A browser playground that compiles a core subset to WebAssembly and runs it in your browser. No server is involved.",
   "Classes with single inheritance, virtual methods, and constructors. Value structs, lists, text, and simple enums.",
+  "Custom binary operators on structs and classes with one operand, and properties with get and set blocks.",
   "Effects with `needs`, failure sets with `fails`, `move` checks, `const` checks, and type inference for plain functions.",
   "A conservative mark-sweep collector for managed values. `NOCTIS_GC_STRESS=1` collects on every allocation and `NOCTIS_GC_STATS=1` reports counts at exit.",
   "One command set: `new`, `check`, `test`, `build`, `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, and a line REPL.",
@@ -69,7 +70,7 @@ const INCLUDES = [
 ];
 
 const MISSING = [
-  "Interfaces with default methods, operator overloading, generics, and properties",
+  "Interfaces with default methods, generics",
   "Maps, JSON, HTTP client and server, dates, regex, SQLite, logging, paths, audio, window, and UI helpers",
   "Scope freeing, arenas, custom allocators and collectors, raw pointers, `unchecked`, and per-frame memory limits",
   "Contracts (`requires`, `ensures`) and opt-in proofs, property tests with shrinking, model checking, refinement types",

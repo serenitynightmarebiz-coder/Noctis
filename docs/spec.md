@@ -1,7 +1,7 @@
 # Noctis 0.1 language specification
 
 This is the implemented subset. Anything not listed here is either rejected by the parser with
-E097/E098 or is not checked yet.
+E097/E098 or is not checked yet. Operator and property signature errors use E150.
 
 ## Source and grammar
 
@@ -83,14 +83,27 @@ unchecked blocks, or per-frame limits in 0.1.
 ## Diagnostics
 
 Syntax and type errors use codes E000 to E003, E010, E020 to E022, E030 to E037, E040, E041,
-E050, E051, E053, E060, E061, E070, E090, E095, E097, E098, and W001. `noctis explain <code>`
+E050, E051, E053, E060, E061, E070, E090, E095, E097, E098, E150, and W001. `noctis explain <code>`
 prints the meaning and an example. Errors print with file, line, column, and an optional
 `help:` fix. `--json` gives `{ ok, diagnostics: [{ code, severity, message, line, column, file,
 fix? }] }`.
 
+## Operators and properties
+
+- Inside a struct or class body, a binary operator declaration takes exactly one operand
+  parameter with a type and an optional return type: `operator + (other: T) -> R { ... }`.
+  Supported operators: `+ - * / % == != < <= > >=`.
+- A property declares a name, a type, and a get and/or set block:
+  `property name: T { get { ... } set(v) { ... } }`.
+- Reading `x.p` calls the `get_p` accessor with `x` as `self` and needs a `get` block.
+- Assigning `x.p = v` calls the `set_p` accessor with the property type for `v` and needs a
+  `set` block.
+- A binary operator on struct or class values must match the declared operand type;
+  otherwise E150.
+
 ## Not in 0.1
 
-Interfaces with default methods, traits, `impl`, namespaces, operator overloading, generics,
-properties, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts, proofs, SIMD,
-debuggers, and profilers. The parser reports E097/E098 for unsupported declarations, and code
-that is outside the WebAssembly subset reports E090 in the browser playground.
+Interfaces with default methods, traits, `impl`, namespaces, generics, maps, JSON, HTTP,
+dates, regex, SQLite, game helpers, contracts, proofs, SIMD, debuggers, and profilers.
+The parser reports E097/E098 for unsupported declarations, and code that is outside the
+WebAssembly subset reports E090 in the browser playground.

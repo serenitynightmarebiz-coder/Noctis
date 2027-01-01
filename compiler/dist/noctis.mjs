@@ -879,6 +879,8 @@ function parse(source, file) {
 
 // compiler/src/sema.ts
 var UNKNOWN = "?";
+var BINARY_OPS = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
+var DUMMY_LOC = { line: 0, col: 0, endCol: 0 };
 var STD = {
   "std.io.print": { params: null, ret: "void", needs: ["Console"], variadic: true },
   "std.io.println": { params: null, ret: "void", needs: ["Console"], variadic: true },
@@ -954,6 +956,7 @@ function typeName(t) {
   return t === UNKNOWN ? "unknown" : t;
 }
 var Sema = class {
+  skipPropHasGetCheck = false;
   diags = [];
   funcs = /* @__PURE__ */ new Map();
   structs = /* @__PURE__ */ new Map();
@@ -1041,6 +1044,91 @@ var Sema = class {
       fails: decl.fails
     };
   }
+  checkOperatorMethod(m, owner) {
+    if (!m.name.startsWith("operator")) return true;
+    const op = m.name.slice(8);
+    if (!BINARY_OPS.includes(op)) {
+      this.regError("E097", `Noctis does not support the operator \`${op}\` on a type.`, m.loc, "Supported operators: + - * / % == != < <= > >=");
+      return false;
+    }
+    const operandParams = m.params.slice(1);
+    if (operandParams.length !== 1) {
+      this.regError("E150", `The operator \`${op}\` in \`${owner}\` needs exactly one operand parameter.`, m.loc, "Write `operator + (other: T) -> R { ... }`.");
+      return false;
+    }
+    if (!operandParams[0].ty) {
+      this.regError("E150", `The operator \`${op}\` needs a typed operand.`, operandParams[0].loc, "Add a type to the operand, for example `(other: T)`.");
+      return false;
+    }
+    return true;
+  }
+  findOperator(op, lt, rt, loc) {
+    const info = this.lookupOperator(op, lt, rt);
+    if (!info) return null;
+    const operandTy = info.params[0];
+    if (rt !== UNKNOWN && operandTy && !this.compatible(operandTy, rt)) {
+      this.error("E150", "The operand of `" + op + "` must be of type `" + typeName(operandTy) + "`.", loc ?? DUMMY_LOC, "Fix the operand or the operator signature.");
+      return null;
+    }
+    return info;
+  }
+  lookupOperator(op, lt, rt) {
+    if (!BINARY_OPS.includes(op)) return null;
+    if (!(this.structs.has(lt) || this.classes.has(lt))) return null;
+    const name = "operator" + op;
+    return this.structs.get(lt)?.methods.get(name) ?? this.classes.get(lt)?.methods.get(name) ?? null;
+  }
+  accessorDecl(p, owner, kind, ty, isGet, valueName) {
+    const params = [{ name: "self", ty: owner, isMut: false, isMove: false, loc: p.loc }];
+    if (!isGet) params.push({ name: valueName ?? "value", ty, isMut: false, isMove: false, loc: p.loc });
+    return {
+      kind: "func",
+      name: `${kind}_${p.name}`,
+      params,
+      returnType: isGet ? ty : null,
+      needs: [],
+      fails: [],
+      body: isGet ? p.getBody : p.setBody,
+      loc: p.loc,
+      isPublic: false,
+      isExport: false,
+      isExtern: false,
+      strict: true,
+      isMethod: true,
+      owner,
+      ownerParam: owner
+    };
+  }
+  collectProps(decl, kind, add) {
+    const props = /* @__PURE__ */ new Map();
+    for (const p of decl.properties ?? []) {
+      if (!p.hasGet && !p.setBody) {
+        this.regError("E021", "The property `" + p.name + "` has no get or set block.", p.loc, "Add `get { ... }` and/or `set(value) { ... }`.");
+        continue;
+      }
+      if (!p.ty || p.ty === UNKNOWN) {
+        this.regError("E150", "The property `" + p.name + "` needs a type.", p.loc, "Write `property name: T { ... }`.");
+        continue;
+      }
+      const info = { name: p.name, ty: p.ty, hasGet: !!p.hasGet, hasSet: !!p.setBody, getMethod: null, setMethod: null };
+      if (p.hasGet) {
+        const d = this.accessorDecl(p, decl.name, "get", p.ty, true);
+        const m = this.makeMethod(d, decl.name, kind);
+        info.getMethod = `get_${p.name}`;
+        this.methodWork.push({ kind, owner: decl.name, info: m });
+        add(info.getMethod, m);
+      }
+      if (p.setBody) {
+        const d = this.accessorDecl(p, decl.name, "set", p.ty, false, p.setParam ?? "value");
+        const m = this.makeMethod(d, decl.name, kind);
+        info.setMethod = `set_${p.name}`;
+        this.methodWork.push({ kind, owner: decl.name, info: m });
+        add(info.setMethod, m);
+      }
+      props.set(p.name, info);
+    }
+    return props;
+  }
   register(program) {
     const takeName = (name, loc, what) => {
       if (this.funcs.has(name) || this.structs.has(name) || this.classes.has(name) || this.enums.has(name)) {
@@ -1106,12 +1194,17 @@ var Sema = class {
             this.regError("E021", `The struct \`${d.name}\` has two methods named \`${m.name}\`.`, m.loc, "Rename one method.");
             continue;
           }
+          if (!this.checkOperatorMethod(m, d.name)) continue;
           const info = this.makeMethod(m, d.name, "struct");
           methods.set(m.name, info);
           methodOrder.push(m.name);
           this.methodWork.push({ kind: "struct", owner: d.name, info });
         }
-        this.structs.set(d.name, { decl: d, fields, fieldMap, methods, methodOrder });
+        const props = this.collectProps(d, "struct", (key, m) => {
+          methods.set(key, m);
+          methodOrder.push(key);
+        });
+        this.structs.set(d.name, { decl: d, fields, fieldMap, methods, methodOrder, props });
         continue;
       }
       if (d.kind === "class") {
@@ -1135,6 +1228,7 @@ var Sema = class {
             continue;
           }
           seenM.add(m.name);
+          if (!this.checkOperatorMethod(m, d.name)) continue;
           const info = this.makeMethod(m, d.name, "class");
           if (m.name === "new") {
             ownCtor = info;
@@ -1144,7 +1238,10 @@ var Sema = class {
             this.methodWork.push({ kind: "class", owner: d.name, info });
           }
         }
-        this.classDrafts.set(d.name, { decl: d, ownFields, ownMethods, ownCtor });
+        const props = this.collectProps(d, "class", (key, m) => {
+          ownMethods.push(m);
+        });
+        this.classDrafts.set(d.name, { decl: d, ownFields, ownMethods, ownCtor, props });
       }
     }
     for (const name of this.classDrafts.keys()) this.resolveClass(name, []);
@@ -1190,7 +1287,8 @@ var Sema = class {
       fieldMap,
       methods,
       vtableOrder,
-      ctorOwn: draft.ownCtor
+      ctorOwn: draft.ownCtor,
+      props: draft.props
     };
     this.classes.set(name, info);
     return info;
@@ -1480,7 +1578,9 @@ var Sema = class {
           this.exprTy.set(t, tt);
           this.identRes.set(t, { kind: "local", ty: tt, name: t.name });
         } else {
+          this.skipPropHasGetCheck = true;
           tt = this.inferExpr(t);
+          this.skipPropHasGetCheck = false;
         }
         if (s.op === "+=") {
           if (tt === "str") {
@@ -1496,6 +1596,15 @@ var Sema = class {
           if (s.op === "%=" && tt === "f64") this.error("E030", "The operator `%=` works on whole numbers only.", s.loc, "Use `int()` on the values first.");
         } else {
           this.expectType(vt, tt, s.value.loc, "this assignment", s.value);
+        }
+        if (t.kind === "member") {
+          const res = this.memberRes.get(t);
+          if (res?.kind === "prop") {
+            const info = (this.classes.get(res.owner) ?? this.structs.get(res.owner))?.props.get(res.prop);
+            if (s.op === "=" && !info?.hasSet) {
+              this.error("E150", "The property `" + res.prop + "` has no set block.", t.loc, "Add `set(value) { ... }` to allow assignment.");
+            }
+          }
         }
         if (t.kind === "ident") {
           const v = this.lookup(t.name);
@@ -1791,6 +1900,15 @@ var Sema = class {
         }
         const ownerInfo = this.classes.get(ot) ?? this.structs.get(ot);
         if (ownerInfo) {
+          const prop = ownerInfo.props.get(e.name);
+          if (prop) {
+            if (!prop.hasGet && !this.skipPropHasGetCheck) {
+              this.error("E150", "The property `" + e.name + "` has no get block.", e.loc, "Add `get { ... }` to allow reading it.");
+            }
+            this.memberRes.set(e, { kind: "prop", owner: ot, prop: e.name, ownerKind: this.classes.has(ot) ? "class" : "struct" });
+            ty = prop.ty;
+            break;
+          }
           const f = ownerInfo.fieldMap.get(e.name);
           if (f) {
             this.memberRes.set(e, { kind: "field", owner: ot, field: e.name, ownerKind: this.classes.has(ot) ? "class" : "struct" });
@@ -1915,6 +2033,12 @@ var Sema = class {
     const op = e.op;
     const num = (t) => t === "i64" || t === "f64";
     const unk = a === UNKNOWN || b === UNKNOWN;
+    if (!unk && (this.structs.has(a) || this.classes.has(a))) {
+      if (this.lookupOperator(op, a, b)) {
+        const m = this.findOperator(op, a, b, e.loc);
+        if (m) return m.returnType;
+      }
+    }
     if (op === "+") {
       if (a === "str" || b === "str") {
         const ok = (t) => t === "str" || t === "i64" || t === "f64" || t === "bool" || t === UNKNOWN || t === "cstr";
@@ -3157,6 +3281,10 @@ static int64_t n_mem_live_objects(void) {
 `;
 
 // compiler/src/codegen_c.ts
+function cIdent(name) {
+  return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+var BINARY_OPS2 = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
 function cStr(s) {
   let out = '"';
   for (const ch of s) {
@@ -3588,7 +3716,7 @@ var CGen = class {
     return out;
   }
   methodCName(m) {
-    return `nm_${m.implOwner}_${m.name}`;
+    return `nm_${m.implOwner}_${cIdent(m.name)}`;
   }
   methodParamsC(kind, owner, m) {
     const selfC = kind === "class" ? `${this.className(owner)}*` : `${this.structName(owner)}*`;
@@ -3630,7 +3758,7 @@ var CGen = class {
       if (c.vtableOrder.length === 0) {
         this.emit(`typedef struct { int _unused; } NV_${name};`);
       } else {
-        const slots = c.vtableOrder.map((m) => `void (*m_${m})(void);`);
+        const slots = c.vtableOrder.map((m) => `void (*m_${cIdent(m)})(void);`);
         this.emit(`typedef struct { ${slots.join(" ")} } NV_${name};`);
       }
     }
@@ -4138,6 +4266,19 @@ var CGen = class {
         return;
       }
       case "assign": {
+        if (s.op === "=" && s.target.kind === "member") {
+          const res = this.sema.memberRes.get(s.target);
+          if (res?.kind === "prop") {
+            const ownerInfo = res.ownerKind === "class" ? this.sema.classes.get(res.owner) : this.sema.structs.get(res.owner);
+            const info = ownerInfo?.props.get(res.prop);
+            const key = info?.setMethod ?? null;
+            if (key) {
+              const code = this.genMethodCallCode(s.target.object, res.ownerKind, res.owner, key, [s.value]);
+              this.emit(`${code};`);
+              return;
+            }
+          }
+        }
         const tt = this.exprTy(s.target);
         if (s.target.kind === "index") {
           const listTy = this.exprTy(s.target.object);
@@ -4510,6 +4651,14 @@ var CGen = class {
         if (res.kind === "enumVariant") return `((int64_t)${res.index})`;
         if (res.kind === "lenProp") return `((int64_t)(${this.genExpr(e.object)})->len)`;
         if (res.kind === "ns") return "0";
+        if (res.kind === "prop") {
+          const ownerInfo = res.ownerKind === "class" ? this.sema.classes.get(res.owner) : this.sema.structs.get(res.owner);
+          const info = ownerInfo?.props.get(res.prop);
+          const key = info?.getMethod ?? null;
+          if (!key) return "0";
+          const m = ownerInfo.methods.get(key);
+          return this.genMethodCallCode(e.object, res.ownerKind, res.owner, key, []);
+        }
         const obj = this.genExpr(e.object);
         if (this.fieldIsPointer(e.object)) return `((${obj})->${e.name})`;
         return `((${obj}).${e.name})`;
@@ -4559,6 +4708,15 @@ var CGen = class {
   }
   genBinary(e) {
     const op = e.op;
+    if (BINARY_OPS2.includes(op)) {
+      const lt2 = this.exprTy(e.left);
+      const rt2 = this.exprTy(e.right);
+      const m = this.sema.findOperator(op, lt2, rt2, e.loc);
+      if (m) {
+        const ownerKind = this.sema.classes.has(m.implOwner) ? "class" : "struct";
+        return this.genMethodCallCode(e.left, ownerKind, m.implOwner, m.name, [e.right]);
+      }
+    }
     let l = this.genExpr(e.left);
     let r = this.genExpr(e.right);
     const lt = this.exprTy(e.left);
@@ -4584,6 +4742,25 @@ var CGen = class {
     }
     return `((${l}) ${op} (${r}))`;
   }
+  genMethodCallCode(objExpr, ownerKind, owner, method, args) {
+    if (ownerKind === "class") {
+      const cls = this.sema.classes.get(owner);
+      const m2 = cls.methods.get(method);
+      const recv = this.genExpr(objExpr);
+      const argVals2 = args.map((a, i) => i < m2.params.length ? this.coerce(a, m2.params[i]) : this.genExpr(a));
+      const r = this.fresh("r");
+      const ret = this.ownType(m2.returnType);
+      const argTypes = [`${this.className(owner)}*`, ...m2.params.map((p) => this.ownType(p))].join(", ");
+      return `({ ${this.className(owner)}* ${r} = (${this.className(owner)}*)(${recv}); ((${ret} (*)(${argTypes}))((NV_${owner}*)${r}->vt)->m_${cIdent(method)})(${[r, ...argVals2].join(", ")}); })`;
+    }
+    const si = this.sema.structs.get(owner);
+    const m = si.methods.get(method);
+    const argVals = args.map((a, i) => i < m.params.length ? this.coerce(a, m.params[i]) : this.genExpr(a));
+    const lv = this.genLValue(objExpr);
+    if (lv !== null) return `${this.methodCName(m)}(&${lv}${argVals.length ? ", " + argVals.join(", ") : ""})`;
+    const t = this.fresh("s");
+    return `({ ${this.structName(owner)} ${t} = ${this.genExpr(objExpr)}; ${this.methodCName(m)}(&${t}${argVals.length ? ", " + argVals.join(", ") : ""}); })`;
+  }
   genCall(e) {
     const res = this.sema.callRes.get(e);
     if (!res) return "0";
@@ -4604,22 +4781,7 @@ var CGen = class {
         return this.genBuiltin(res.name, e);
       case "method": {
         if (callee.kind !== "member") return "0";
-        if (res.ownerKind === "class") {
-          const cls = this.sema.classes.get(res.owner);
-          const m2 = cls.methods.get(res.method);
-          const recv = this.genExpr(callee.object);
-          const args2 = this.genArgs(e.args, m2.params);
-          const r = this.fresh("r");
-          const ret = this.ownType(m2.returnType);
-          const argTypes = [`${this.className(res.owner)}*`, ...m2.params.map((p) => this.ownType(p))].join(", ");
-          return `({ ${this.className(res.owner)}* ${r} = (${this.className(res.owner)}*)(${recv}); ((${ret} (*)(${argTypes}))((NV_${res.owner}*)${r}->vt)->m_${res.method})(${[r, ...args2].join(", ")}); })`;
-        }
-        const m = this.sema.structs.get(res.owner).methods.get(res.method);
-        const args = this.genArgs(e.args, m.params);
-        const lv = this.genLValue(callee.object);
-        if (lv !== null) return `${this.methodCName(m)}(&${lv}${args.length ? ", " + args.join(", ") : ""})`;
-        const t = this.fresh("s");
-        return `({ ${this.structName(res.owner)} ${t} = ${this.genExpr(callee.object)}; ${this.methodCName(m)}(&${t}${args.length ? ", " + args.join(", ") : ""}); })`;
+        return this.genMethodCallCode(callee.object, res.ownerKind, res.owner, res.method, e.args);
       }
       case "strMethod": {
         if (callee.kind !== "member") return "0";
@@ -5926,7 +6088,7 @@ subset. Use the native build for the full language.
 15. Limits in 0.1
 -----------------
 
-No interfaces or default methods, no operator overloading, no generics, no
+No interfaces or default methods, no generics, no
 namespaces or traits, no packages from git yet (relative imports work), no
 LSP, debugger, profiler, bind generator, game targets, Android, iOS, or
 editor extensions. See docs/roadmap.md.
@@ -6813,7 +6975,8 @@ var EXPLAIN = {
   E070: { title: "A value of this type cannot be printed.", body: "Example: `print(dog)` where `dog` is a class value.\nFix: print its fields, such as `print(dog.name)`." },
   E090: { title: "This feature is not in the browser playground subset.", body: "The playground compiles to WebAssembly and keeps a small core: numbers, text values, print, control flow, and functions.\nFix: run the program with the native compiler: `noctis run file.noct`." },
   E095: { title: "A type cannot cross the C boundary.", body: "Example: `export fn greet(name: str) -> void`.\nFix: use `cstr` in extern and export signatures. A `str` call argument converts to `cstr` automatically." },
-  E097: { title: "Operator overloading is not part of Noctis 0.1.", body: "Example: `operator +` inside a class.\nFix: write a named method such as `add`." },
+  E097: { title: "An operator token is not supported.", body: "Example: `operator << (other: T) -> T`.\nFix: supported operators: + - * / % == != < <= > >=." },
+  E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
   E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
   W001: { title: "A local variable is never used.", body: "Reported by `noctis lint`.\nFix: remove the variable, or use it. Names that start with `_` are ignored." }
 };

@@ -141,7 +141,7 @@ test("diagnostics: effects, fails, move, const, types, names, fields, printing",
     [`struct P { x: i64 }\nmain {\n    let p = P { y: 1 }\n}\n`, "E031", 3],
     [`class C { x: i64 }\nmain {\n    let c = C { x: 1 }\n}\n`, "E032", 3],
     [`interface Shape { area() }\n`, "E098", 1],
-    [`class V {\n    operator + (other) { return 1 }\n}\n`, "E097", 2],
+    [`class V {\n    operator + (other) { return 1 }\n}\n`, "E150", 2],
     [`class C { x: i64 }\nmain {\n    let c = C { x: 1 }\n    print(c)\n}\n`, "E032", 3],
     [`main {\n    len(3)\n}\n`, "E030", 2],
     [`fn add(a: i64, b: i64) -> i64 { return a + b }\nmain {\n    add(1)\n}\n`, "E037", 3],
@@ -339,6 +339,45 @@ test("imports: missing file, cycle, and duplicate names are reported", () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("imports across files: shapes, util, and app share one program", () => {
+  const dir = tmp();
+  write(dir, "shapes.noct", `class Point {
+    x: i64
+    y: i64
+    fn new(x: i64, y: i64) {
+        self.x = x
+        self.y = y
+    }
+    fn sum(self) -> i64 {
+        return self.x + self.y
+    }
+}
+
+fn make_point(x: i64, y: i64) -> Point {
+    return Point(x, y)
+}
+`);
+  write(dir, "util.noct", `import "shapes.noct"
+
+fn label(p: Point) -> str {
+    return "pt"
+}
+`);
+  write(dir, "app.noct", `import "shapes.noct"
+import "util.noct"
+
+main {
+    let p = make_point(3, 4)
+    print(p.sum())
+    print(label(p))
+}
+`);
+  const r = cli(["run", join(dir, "app.noct")], { cwd: dir });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "7\npt\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("WebAssembly backend runs fib, loops, functions and strings", async () => {
   const src = `fn fib(n: i64) -> i64 {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nfn add(a: f64, b: f64) -> f64 { return a + b }\nmain {\n    print("hello from wasm")\n    let total = 0\n    for i in 0..6 { total += i }\n    while total > 10 { total -= 5 }\n    print(add(1.5, 2.0), total, fib(10), 9 % 4, 7 / 2, 2.0 / 4.0)\n    let x = 3\n    x = x * 2 + 1\n    print(x, !(x == 7), x >= 7 && x != 0, "a" == "b")\n}\n`;
   // "a" == "b" is not in the playlist subset; use a supported program instead.
@@ -462,4 +501,26 @@ test("in-process time report is emitted only when requested", () => {
   assert.equal(timed.status, 0, timed.stderr);
   assert.match(timed.stderr, /\[noctis time\] \d+/);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("structs and classes: properties and custom operators", () => {
+  const dir = tmp();
+  const src = `struct S {\n    x: i64\n    y: i64\n    property label: i64 { get { return self.x } set(v) { self.y = v } }\n}\nstruct T {\n    x: i64\n    operator + (other: T) -> T { return other }\n}\nclass P {\n    n: i64\n    property label: i64 { get { return self.n } set(v) { self.n = v } }\n    operator + (other: P) -> P { return other }\n    fn new(n: i64) { self.n = n }\n}\nmain {\n    let a = S { x: 1, y: 0 }\n    print(a.label)\n    a.label = 5\n    print(a.y)\n    let t = T { x: 2 }\n    let u = t + t\n    print(u.x)\n    let p = P(3)\n    print(p.label)\n    p.label = 7\n    print(p.n)\n    let q = p + p\n    print(q.n)\n}\n`;
+  const r = runProgram(dir, "props_ops.noct", src);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "1\n5\n2\n3\n7\n7\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("operator and property signature errors", () => {
+  const cases = [
+    `struct S {\n    x: i64\n    operator + (other: i64) -> i64 { return 1 }\n}\nmain {\n    let a = S { x: 1 }\n    let b = a + a\n}\n`,
+    `struct S {\n    x: i64\n    property label: i64 { get { return 1 } }\n}\nmain {\n    let a = S { x: 1 }\n    a.label = 5\n}\n`,
+    `struct S {\n    x: i64\n    property label: i64 { set(v) { } }\n}\nmain {\n    let a = S { x: 1 }\n    print(a.label)\n}\n`,
+    `struct S {\n    x: i64\n    operator + (a: i64, b: i64) -> i64 { return 1 }\n}\n`,
+  ];
+  for (const src of cases) {
+    const diags = codesOf(src).filter((d) => d.severity === "error");
+    assert.ok(diags.some((d) => d.code === "E150"), `expected E150 for source:\n${src}\ngot: ${diags.map((d) => d.code + " " + d.message).join(" | ")}`);
+  }
 });

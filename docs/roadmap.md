@@ -10,6 +10,10 @@ run covers it.
   `const` checks, mixed in one file.
 - Structs (value types), classes with single inheritance, virtual methods, and constructors,
   enums, lists, text, `for`/`while`/`if`, `break`/`continue`, `return`, `fail`.
+- Custom binary operators on structs and classes: one operand for binary ops, for example
+  `operator + (other: T) -> R` and `Vec2 + Vec2`.
+- Properties on structs and classes: `property name: T { get { ... } set(v) { ... } }`,
+  read with the `get` accessor and assign with the `set` accessor.
 - Built-ins: `print`, `len`, `str`, `int`, `float`, `assert`, `input`. `std`: `io`, `fs`, `cli`,
   `env`, `time`, `random`, `math`.
 - Conservative mark-sweep collector with `NOCTIS_GC_STRESS` and `NOCTIS_GC_STATS`.
@@ -42,8 +46,7 @@ run covers it.
 
 ## Not started
 
-- Interfaces with default methods, properties, operator overloading (`Vec2 + Vec2`), generic
-  classes and functions.
+- Interfaces with default methods, generic classes and functions.
 - Maps, JSON, HTTP client and server, dates, regex, SQLite, logging, paths, CLI helpers, game
   basics (Vec2, Vec3, input, audio, window, UI).
 - Managed arenas per frame, scope freeing, custom allocators and collectors, raw pointers and

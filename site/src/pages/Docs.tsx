@@ -78,6 +78,31 @@ main {
 }
 `;
 
+const OPERATORS_PROPERTIES = `struct Vec2 {
+    x: f64
+    y: f64
+
+    operator + (other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+struct Counter {
+    n: i64
+
+    property value: i64 { get { return self.n } set(v) { self.n = v } }
+}
+
+main {
+    let a = Vec2 { x: 1.0, y: 2.0 }
+    let b = a + a
+    print(b.x, b.y)
+    let c = Counter { n: 0 }
+    c.value = 5
+    print(c.value, c.n)
+}
+`;
+
 const ERRORS = `fn loud(name: str) -> void {
     print("HEY", name)
 }
@@ -212,6 +237,14 @@ export const DOC_PAGES: DocPage[] = [
           constructor. A base constructor with no parameters runs automatically.
         </Text>
         <CodeBlock code={STRUCTS} language="c" title="shapes.noct" hasLineNumbers />
+        <Heading level={2}>Operators and properties</Heading>
+        <Text>
+          Structs and classes support binary operators with one operand:
+          <Text type="code" display="inline">operator + (other: T)</Text>. Properties declare
+          a name, a type, and get and/or set blocks. Reading a property calls the get accessor;
+          assigning to it calls the set accessor.
+        </Text>
+        <CodeBlock code={OPERATORS_PROPERTIES} language="c" title="operators_properties.noct" hasLineNumbers />
         <Heading level={2}>Lists and text</Heading>
         <Text>
           Lists hold i64, f64, bool, str, or class values. Lists of struct values are not supported
@@ -220,8 +253,8 @@ export const DOC_PAGES: DocPage[] = [
         </Text>
         <CodeBlock code={LISTS} language="c" title="lists.noct" hasLineNumbers />
         <Text type="supporting">
-          Not in 0.1: interfaces with default methods, operator overloading, generics, properties,
-          interfaces, and maps. The parser reports a clear error for these.
+          Not in 0.1: interfaces with default methods, generics, interfaces, and maps. The parser
+          reports a clear error for these.
         </Text>
       </VStack>
     ),
