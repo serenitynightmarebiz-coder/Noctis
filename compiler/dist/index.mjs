@@ -1,0 +1,5549 @@
+// compiler/src/types.ts
+function diag(code, message, loc, fix, phase = "type", severity = "error") {
+  return {
+    code,
+    severity,
+    message,
+    fix,
+    file: loc.file,
+    line: loc.line,
+    column: loc.col,
+    length: Math.max(1, loc.endCol - loc.col),
+    phase
+  };
+}
+function tyIsList(t) {
+  return t.startsWith("[") && t.endsWith("]");
+}
+function tyListElem(t) {
+  return t.slice(1, -1);
+}
+
+// compiler/src/parser.ts
+var OPS3 = ["..."];
+var OPS2 = ["->", "..", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "=>"];
+function tokenize(source, file) {
+  const tokens = [];
+  const diagnostics = [];
+  let i = 0;
+  let line = 1;
+  let col = 1;
+  const loc = () => ({ line, col, endCol: col + 1, file });
+  const advance = () => {
+    const ch = source[i++];
+    if (ch === "\n") {
+      line++;
+      col = 1;
+    } else {
+      col++;
+    }
+    return ch;
+  };
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === " " || ch === "	" || ch === "\r" || ch === "\n") {
+      advance();
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") advance();
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const start = loc();
+      advance();
+      advance();
+      let closed = false;
+      while (i < source.length) {
+        if (source[i] === "*" && source[i + 1] === "/") {
+          advance();
+          advance();
+          closed = true;
+          break;
+        }
+        advance();
+      }
+      if (!closed) diagnostics.push(diag("E000", "This comment starts with `/*` but never ends.", start, "Add `*/` where the comment should stop.", "parse"));
+      continue;
+    }
+    const startLine = line, startCol = col;
+    if (/[A-Za-z_]/.test(ch)) {
+      let v = "";
+      while (i < source.length && /[A-Za-z0-9_]/.test(source[i])) v += advance();
+      tokens.push({ kind: "id", value: v, line: startLine, col: startCol, endCol: col });
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let v = "";
+      if (ch === "0" && (source[i + 1] === "x" || source[i + 1] === "X")) {
+        v += advance();
+        v += advance();
+        while (i < source.length && /[0-9a-fA-F_]/.test(source[i])) v += advance();
+      } else {
+        while (i < source.length && /[0-9_]/.test(source[i])) v += advance();
+        if (source[i] === "." && /[0-9]/.test(source[i + 1] ?? "")) {
+          v += advance();
+          while (i < source.length && /[0-9_]/.test(source[i])) v += advance();
+        }
+        if (source[i] === "e" || source[i] === "E") {
+          v += advance();
+          if (source[i] === "+" || source[i] === "-") v += advance();
+          while (i < source.length && /[0-9_]/.test(source[i])) v += advance();
+        }
+      }
+      tokens.push({ kind: "num", value: v, line: startLine, col: startCol, endCol: col });
+      continue;
+    }
+    if (ch === '"') {
+      advance();
+      let v = "";
+      let closed = false;
+      while (i < source.length) {
+        const c = source[i];
+        if (c === '"') {
+          advance();
+          closed = true;
+          break;
+        }
+        if (c === "\n") break;
+        if (c === "\\") {
+          advance();
+          const e = source[i];
+          if (e === void 0) break;
+          advance();
+          if (e === "n") v += "\n";
+          else if (e === "t") v += "	";
+          else if (e === "r") v += "\r";
+          else if (e === "0") v += "\0";
+          else if (e === "\\") v += "\\";
+          else if (e === '"') v += '"';
+          else if (e === "$") v += "$";
+          else v += e;
+        } else {
+          v += advance();
+        }
+      }
+      if (!closed) {
+        diagnostics.push(diag("E000", 'This text string starts with `"` but never ends.', { line: startLine, col: startCol, endCol: col, file }, 'Add the closing `"` at the end of the text.', "parse"));
+      }
+      tokens.push({ kind: "str", value: v, line: startLine, col: startCol, endCol: col });
+      continue;
+    }
+    const three = source.slice(i, i + 3);
+    if (OPS3.includes(three)) {
+      for (let k = 0; k < 3; k++) advance();
+      tokens.push({ kind: "op", value: three, line: startLine, col: startCol, endCol: col });
+      continue;
+    }
+    const two = source.slice(i, i + 2);
+    if (OPS2.includes(two)) {
+      advance();
+      advance();
+      tokens.push({ kind: "op", value: two, line: startLine, col: startCol, endCol: col });
+      continue;
+    }
+    if ("(){}[],:;.+-*/%<>=!?".includes(ch)) {
+      advance();
+      tokens.push({ kind: "op", value: ch, line: startLine, col: startCol, endCol: col });
+      continue;
+    }
+    advance();
+    diagnostics.push(diag("E000", `Noctis does not understand the character \`${ch}\`.`, { line: startLine, col: startCol, endCol: col, file }, "Remove it, or put it inside a text string.", "parse"));
+  }
+  tokens.push({ kind: "eof", value: "", line, col, endCol: col });
+  return { tokens, diagnostics };
+}
+var RESERVED_TOP = /* @__PURE__ */ new Set(["fn", "struct", "class", "test", "import", "needs", "fails", "pub", "export", "extern", "enum", "settings", "arena"]);
+var Parser = class {
+  constructor(tokens, file) {
+    this.tokens = tokens;
+    this.file = file;
+  }
+  p = 0;
+  diagnostics = [];
+  peek(offset = 0) {
+    return this.tokens[Math.min(this.p + offset, this.tokens.length - 1)];
+  }
+  at(v, offset = 0) {
+    const t = this.peek(offset);
+    return (t.kind === "id" || t.kind === "op") && t.value === v;
+  }
+  eat(v) {
+    if (this.at(v)) {
+      this.p++;
+      return true;
+    }
+    return false;
+  }
+  next() {
+    return this.tokens[this.p++];
+  }
+  loc(t = this.peek()) {
+    return { line: t.line, col: t.col, endCol: t.endCol, file: this.file };
+  }
+  err(code, message, t = this.peek(), fix) {
+    this.diagnostics.push(diag(code, message, this.loc(t), fix, "parse"));
+  }
+  expect(v, what) {
+    if (this.at(v)) return this.next();
+    const t = this.peek();
+    this.err("E001", `Expected \`${v}\`${what ? ` ${what}` : ""}, but found ${t.kind === "eof" ? "the end of the file" : `\`${t.value}\``}.`, t, `Add \`${v}\` here.`);
+    return { kind: "op", value: v, line: t.line, col: t.col, endCol: t.endCol };
+  }
+  expectId(what) {
+    const t = this.peek();
+    if (t.kind === "id") return this.next();
+    this.err("E001", `Expected ${what}, but found ${t.kind === "eof" ? "the end of the file" : `\`${t.value}\``}.`, t, `Write a name for the ${what}.`);
+    return { kind: "id", value: "_missing", line: t.line, col: t.col, endCol: t.endCol };
+  }
+  skipLine(t) {
+  }
+  parseProgram() {
+    const decls = [];
+    while (this.peek().kind !== "eof") {
+      const before = this.p;
+      const d = this.parseTop();
+      if (d) decls.push(d);
+      if (this.p === before) {
+        this.p++;
+      }
+    }
+    return { decls, file: this.file };
+  }
+  parseTop() {
+    const t = this.peek();
+    if (this.eat("import")) {
+      const s = this.peek();
+      if (s.kind !== "str") {
+        this.err("E002", "`import` needs a file path in quotes.", s, 'Write `import "other.noct"`.');
+        return null;
+      }
+      this.next();
+      return { kind: "import", path: s.value, loc: this.loc(t) };
+    }
+    if (this.eat("needs") || this.at("fails")) {
+      const onlyNeeds = t.value === "needs" && this.p > 0 && this.tokens[this.p - 1]?.value === "needs";
+      const needs = [];
+      const fails = [];
+      const readList = (into) => {
+        while (true) {
+          into.push(this.readPathName());
+          if (!this.eat(",")) break;
+        }
+      };
+      if (onlyNeeds) readList(needs);
+      if (this.eat("fails")) readList(fails);
+      if (onlyNeeds && this.at("needs")) {
+        this.next();
+        readList(needs);
+      }
+      if (onlyNeeds || fails.length) return { kind: "fileNeeds", needs, fails, loc: this.loc(t) };
+    }
+    if (this.eat("settings")) {
+      const group = this.expectId("a settings group").value;
+      const entries = [];
+      this.expect("{");
+      while (!this.at("}") && this.peek().kind !== "eof") {
+        const before = this.p;
+        const keyTok = this.expectId("a setting name");
+        this.expect(":", "after the setting name");
+        const valTok = this.peek();
+        let value = "";
+        if (valTok.kind === "str" || valTok.kind === "id" || valTok.kind === "num") {
+          value = valTok.value;
+          this.next();
+        } else {
+          this.err("E001", "A setting needs a value.", valTok, "Write `allocator: default`, `frame`, `pool`, or `custom`.");
+        }
+        entries.push({ key: keyTok.value, value, loc: this.loc(keyTok) });
+        this.eat(",");
+        this.eat(";");
+        if (this.p === before) this.next();
+      }
+      this.expect("}");
+      return { kind: "settings", group, entries, loc: this.loc(t) };
+    }
+    if (this.eat("test")) {
+      const n = this.peek();
+      if (n.kind !== "str") this.err("E002", "A test needs a name in quotes.", n, 'Write `test "what it checks" { ... }`.');
+      else this.next();
+      const body = this.parseBlock();
+      return { kind: "test", name: n.kind === "str" ? n.value : "test", body, loc: this.loc(t) };
+    }
+    let isPublic = false, isExport = false, isExtern = false;
+    while (true) {
+      if (this.eat("pub")) {
+        isPublic = true;
+        continue;
+      }
+      if (this.eat("export")) {
+        isExport = true;
+        isPublic = true;
+        continue;
+      }
+      if (this.eat("extern")) {
+        isExtern = true;
+        if (this.peek().kind === "str") this.next();
+        continue;
+      }
+      break;
+    }
+    if (this.eat("struct")) return this.parseStruct(isPublic);
+    if (this.eat("class")) return this.parseClass(isPublic);
+    if (this.eat("enum")) return this.parseEnum(isPublic);
+    if (this.at("interface") || this.at("trait") || this.at("impl") || this.at("namespace")) {
+      const bad = this.next();
+      this.err("E098", `\`${bad.value}\` is not part of Noctis 0.1.`, bad, "Use a struct, class, or plain top-level function. Traits, interfaces, and namespaces are on the roadmap.");
+      return null;
+    }
+    const hasFn = this.eat("fn");
+    if (hasFn || isPublic || isExport || isExtern || this.peek().kind === "id" && !RESERVED_TOP.has(this.peek().value)) {
+      const f = this.parseFunc({ isPublic, isExport, isExtern, hasFn, isMethod: false });
+      if (f) return f;
+      return null;
+    }
+    this.err("E001", `Noctis does not understand \`${this.peek().value}\` at the top of the file.`, this.peek(), "Start the line with `fn`, `struct`, `class`, `test`, `needs`, `import`, or a function name.");
+    this.next();
+    return null;
+  }
+  readPathName() {
+    let s = this.expectId("a name").value;
+    while (this.eat(".")) s += "." + this.expectId("a name").value;
+    return s;
+  }
+  parseNeedsFails() {
+    const needs = [], fails = [];
+    if (this.eat("needs")) {
+      if (this.eat("{")) {
+        while (!this.at("}") && this.peek().kind !== "eof") {
+          needs.push(this.readPathName());
+          this.eat(",");
+        }
+        this.expect("}");
+      } else {
+        do {
+          needs.push(this.readPathName());
+        } while (this.eat(","));
+      }
+    }
+    if (this.eat("fails")) {
+      if (this.eat("{")) {
+        while (!this.at("}") && this.peek().kind !== "eof") {
+          fails.push(this.readPathName());
+          this.eat(",");
+        }
+        this.expect("}");
+      } else {
+        do {
+          fails.push(this.readPathName());
+        } while (this.eat(","));
+      }
+    }
+    return { needs, fails };
+  }
+  parseFunc(opts) {
+    const nameTok = this.expectId("a function name");
+    if (nameTok.value === "_missing") return null;
+    const params = [];
+    if (this.eat("(")) {
+      while (!this.at(")") && this.peek().kind !== "eof") {
+        let isMut = false, isMove = false;
+        if (this.eat("mut")) isMut = true;
+        if (this.eat("move")) isMove = true;
+        const pn = this.expectId("a parameter name");
+        let ty = null;
+        if (this.eat(":")) ty = this.parseType();
+        params.push({ name: pn.value, ty, isMut, isMove, loc: this.loc(pn) });
+        if (!this.eat(",")) break;
+      }
+      this.expect(")");
+    } else if (nameTok.value !== "main") {
+      this.err("E001", "A function needs parentheses after its name.", this.peek(), `Write \`${nameTok.value}(...) { ... }\`.`);
+    }
+    let returnType = null;
+    if (this.eat("->")) returnType = this.parseType();
+    const { needs, fails } = this.parseNeedsFails();
+    let body;
+    if (!this.at("{")) {
+      if (opts.isExtern) {
+        body = { kind: "block", stmts: [], loc: this.loc(nameTok) };
+      } else {
+        this.err("E001", `The function \`${nameTok.value}\` needs a body.`, this.peek(), `Add \`{ ... }\` after the function header.`);
+        while (this.peek().kind !== "eof" && !this.at("{") && !RESERVED_TOP.has(this.peek().value)) this.next();
+        if (!this.at("{")) return null;
+        body = this.parseBlock();
+      }
+    } else {
+      body = this.parseBlock();
+    }
+    const strict = opts.hasFn || opts.isExtern || needs.length > 0 || fails.length > 0;
+    return {
+      kind: "func",
+      name: nameTok.value,
+      params,
+      returnType,
+      needs,
+      fails,
+      body,
+      loc: this.loc(nameTok),
+      isPublic: opts.isPublic,
+      isExport: opts.isExport,
+      isExtern: opts.isExtern,
+      strict,
+      isMethod: opts.isMethod,
+      owner: opts.owner,
+      ownerParam: opts.ownerParam,
+      hasFnKeyword: opts.hasFn
+    };
+  }
+  parseType() {
+    if (this.eat("[")) {
+      const inner = this.parseType();
+      this.expect("]");
+      return `[${inner}]`;
+    }
+    if (this.eat("&") || this.eat("*")) return this.parseType();
+    const t = this.expectId("a type");
+    let name = t.value;
+    if (this.at("<")) {
+      this.next();
+      const args = [];
+      do {
+        args.push(this.parseType());
+      } while (this.eat(","));
+      this.expect(">");
+      name += "<" + args.join(",") + ">";
+    }
+    const map = { int: "i64", integer: "i64", i64: "i64", float: "f64", f64: "f64", string: "str", str: "str", text: "str", bool: "bool", boolean: "bool", void: "void", cstr: "cstr", raw: "raw", ptr: "raw" };
+    return map[name] ?? name;
+  }
+  parseFieldsAndMethods(owner, ownerParam) {
+    const fields = [];
+    const methods = [];
+    const properties = [];
+    this.expect("{");
+    while (!this.at("}") && this.peek().kind !== "eof") {
+      const before = this.p;
+      let isPublic = false, isExport = false, isExtern = false, hasFn = false;
+      while (true) {
+        if (this.eat("pub")) {
+          isPublic = true;
+          continue;
+        }
+        if (this.eat("export")) {
+          isExport = true;
+          continue;
+        }
+        if (this.eat("extern")) {
+          isExtern = true;
+          continue;
+        }
+        break;
+      }
+      if (this.at("property")) {
+        const propLoc = this.loc(this.next());
+        const pn = this.expectId("a property name");
+        this.expect(":", "after the property name");
+        const pty = this.parseType();
+        this.expect("{");
+        let hasGet = false, getBody = null, setParam = null, setBody = null;
+        while (!this.at("}") && this.peek().kind !== "eof") {
+          const beforeProp = this.p;
+          if (this.eat("get")) {
+            if (this.eat("(")) {
+              this.expect(")");
+            }
+            hasGet = true;
+            getBody = this.parseBlock();
+          } else if (this.eat("set")) {
+            if (this.eat("(")) {
+              const pv = this.expectId("a value name");
+              setParam = pv.value;
+              this.expect(")");
+            } else setParam = "value";
+            setBody = this.parseBlock();
+          } else {
+            this.err("E001", "Expected `get` or `set` in a property.", this.peek(), "Write `get { ... }` or `set(value) { ... }`.");
+            this.next();
+          }
+          this.eat(",");
+          this.eat(";");
+          if (this.p === beforeProp) this.next();
+        }
+        this.expect("}");
+        if (!hasGet && !setBody) this.err("E021", `The property \`${pn.value}\` has no get or set block.`, pn, "Add `get { ... }` and/or `set(value) { ... }`.");
+        properties.push({ name: pn.value, ty: pty, hasGet, getBody, setParam, setBody, loc: this.loc(pn) });
+        this.eat(",");
+        this.eat(";");
+        continue;
+      }
+      if (this.eat("fn")) hasFn = true;
+      if (this.at("new") && this.peek(1).value === "(") {
+        this.next();
+        const params = this.parseParamList();
+        const { needs, fails } = this.parseNeedsFails();
+        const body = this.parseBlock();
+        methods.push({
+          kind: "func",
+          name: "new",
+          params,
+          returnType: owner,
+          needs,
+          fails,
+          body,
+          loc: this.loc(),
+          isPublic: true,
+          isExport: false,
+          isExtern: false,
+          strict: hasFn || needs.length > 0 || fails.length > 0,
+          isMethod: true,
+          owner,
+          ownerParam,
+          hasFnKeyword: hasFn
+        });
+      } else if (this.at("operator")) {
+        const opTok = this.peek(1);
+        const ops = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
+        if (!ops.includes(opTok.value)) {
+          this.err("E097", `Noctis does not support the operator \`${opTok.value}\` on a type.`, opTok, "Supported operators: + - * / % == != < <= > >=");
+          while (this.peek().kind !== "eof" && !this.at("{")) this.next();
+          if (this.at("{")) this.skipBalanced();
+        } else {
+          this.next();
+          this.next();
+          const rest = this.parseParamList();
+          let ret = null;
+          if (this.eat("->")) ret = this.parseType();
+          const { needs, fails } = this.parseNeedsFails();
+          const body = this.parseBlock();
+          const selfParam = { name: "self", ty: owner, isMut: false, isMove: false, loc: this.loc(opTok) };
+          methods.push({
+            kind: "func",
+            name: "operator" + opTok.value,
+            params: [selfParam, ...rest],
+            returnType: ret,
+            needs,
+            fails,
+            body,
+            loc: this.loc(opTok),
+            isPublic: true,
+            isExport: false,
+            isExtern: false,
+            strict: hasFn || needs.length > 0 || fails.length > 0,
+            isMethod: true,
+            owner,
+            ownerParam,
+            hasFnKeyword: hasFn
+          });
+        }
+      } else {
+        const nameTok = this.peek();
+        if (hasFn || this.peek(1).value === "(") {
+          const f = this.parseFunc({ isPublic, isExport, isExtern, hasFn, isMethod: true, owner, ownerParam });
+          if (f) methods.push(f);
+        } else if (nameTok.kind === "id") {
+          this.next();
+          this.expect(":", "after the field name");
+          const ty = this.parseType();
+          fields.push({ name: nameTok.value, ty, loc: this.loc(nameTok) });
+          this.eat(",");
+          this.eat(";");
+        } else {
+          this.err("E001", "Expected a field or method.", this.peek(), "Write `name: type` for a field, or `fn name(...) { ... }` for a method.");
+          this.next();
+        }
+      }
+      this.eat(",");
+      this.eat(";");
+      if (this.p === before) this.next();
+    }
+    this.expect("}");
+    return { fields, methods, properties };
+  }
+  parseParamList() {
+    const params = [];
+    this.expect("(");
+    while (!this.at(")") && this.peek().kind !== "eof") {
+      let isMut = false, isMove = false;
+      if (this.eat("mut")) isMut = true;
+      if (this.eat("move")) isMove = true;
+      const pn = this.expectId("a parameter name");
+      let ty = null;
+      if (this.eat(":")) ty = this.parseType();
+      params.push({ name: pn.value, ty, isMut, isMove, loc: this.loc(pn) });
+      if (!this.eat(",")) break;
+    }
+    this.expect(")");
+    return params;
+  }
+  parseStruct(isPublic) {
+    const n = this.expectId("a struct name");
+    const { fields, methods, properties } = this.parseFieldsAndMethods(n.value, "self");
+    return { kind: "struct", name: n.value, fields, methods, properties, loc: this.loc(n), isPublic };
+  }
+  parseClass(isPublic) {
+    const n = this.expectId("a class name");
+    let ext = null;
+    if (this.eat("extends")) ext = this.expectId("a base class name").value;
+    const { fields, methods, properties } = this.parseFieldsAndMethods(n.value, "self");
+    return { kind: "class", name: n.value, extends: ext, fields, methods, properties, loc: this.loc(n), isPublic };
+  }
+  parseEnum(isPublic) {
+    const n = this.expectId("an enum name");
+    const variants = [];
+    if (this.eat("{")) {
+      while (!this.at("}") && this.peek().kind !== "eof") {
+        variants.push(this.expectId("a variant name").value);
+        this.eat(",");
+      }
+      this.expect("}");
+    }
+    return { kind: "enum", name: n.value, variants, loc: this.loc(n), isPublic };
+  }
+  skipBalanced() {
+    let depth = 0;
+    do {
+      const t = this.next();
+      if (t.value === "{") depth++;
+      else if (t.value === "}") depth--;
+      if (t.kind === "eof") break;
+    } while (depth > 0);
+  }
+  parseBlock() {
+    const start = this.expect("{");
+    const stmts = [];
+    while (!this.at("}") && this.peek().kind !== "eof") {
+      const before = this.p;
+      const s = this.parseStmt();
+      if (s) stmts.push(s);
+      if (this.p === before) this.next();
+    }
+    this.expect("}", "to close this block");
+    return { kind: "block", stmts, loc: this.loc(start) };
+  }
+  parseStmt() {
+    const t = this.peek();
+    if (this.eat("let") || this.eat("const") || this.eat("var")) {
+      const isConst = t.value === "const";
+      const nameTok = this.expectId("a variable name");
+      let ty = null;
+      if (this.eat(":")) ty = this.parseType();
+      let value = null;
+      if (this.eat("=")) value = this.parseExpr();
+      this.eat(";");
+      if (!value && !ty) this.err("E010", `The variable \`${nameTok.value}\` has no value and no type.`, nameTok, `Give it a value, for example \`let ${nameTok.value} = 0\`.`);
+      return { kind: "let", name: nameTok.value, ty, value, isConst, loc: this.loc(t), nameLoc: this.loc(nameTok) };
+    }
+    if (this.eat("return")) {
+      let value = null;
+      if (!this.at("}") && !this.at(";") && this.peek().line === t.line) value = this.parseExpr();
+      else if (!this.at("}") && !this.at(";") && this.peek().line === t.line + 0) value = this.parseExpr();
+      this.eat(";");
+      return { kind: "return", value, loc: this.loc(t) };
+    }
+    if (this.eat("if")) {
+      const cond = this.parseExpr();
+      const then = this.parseBlock();
+      let els = null;
+      if (this.eat("else")) {
+        if (this.at("if")) {
+          const nested = this.parseStmt();
+          if (nested && nested.kind === "if") {
+            return { kind: "if", cond, then, else: nested, loc: this.loc(t) };
+          }
+        } else els = this.parseBlock();
+      }
+      return { kind: "if", cond, then, else: els, loc: this.loc(t) };
+    }
+    if (this.eat("while")) {
+      const cond = this.parseExpr();
+      const body = this.parseBlock();
+      return { kind: "while", cond, body, loc: this.loc(t) };
+    }
+    if (this.eat("for")) {
+      const v = this.expectId("a loop variable");
+      this.expect("in", "after the loop variable");
+      const first = this.parseExpr();
+      if (this.eat("..")) {
+        const end = this.parseExpr();
+        const body2 = this.parseBlock();
+        return { kind: "forRange", varName: v.value, varLoc: this.loc(v), start: first, end, body: body2, loc: this.loc(t) };
+      }
+      const body = this.parseBlock();
+      return { kind: "forEach", varName: v.value, varLoc: this.loc(v), iterable: first, body, loc: this.loc(t) };
+    }
+    if (this.eat("break")) {
+      this.eat(";");
+      return { kind: "break", loc: this.loc(t) };
+    }
+    if (this.eat("continue")) {
+      this.eat(";");
+      return { kind: "continue", loc: this.loc(t) };
+    }
+    if (this.eat("fail")) {
+      let value = null;
+      if (!this.at("}") && !this.at(";") && !this.at("else")) value = this.parseExpr();
+      this.eat(";");
+      return { kind: "fail", value, loc: this.loc(t) };
+    }
+    if (this.eat("defer")) {
+      const inner = this.parseStmt();
+      if (!inner) return { kind: "block", body: { kind: "block", stmts: [], loc: this.loc(t) }, loc: this.loc(t) };
+      return { kind: "defer", stmt: inner, loc: this.loc(t) };
+    }
+    if (this.eat("unchecked")) {
+      const body = this.parseBlock();
+      return { kind: "unchecked", body, loc: this.loc(t) };
+    }
+    if (this.eat("arena")) {
+      const n = this.expectId("an arena name");
+      const body = this.parseBlock();
+      return { kind: "arena", name: n.value, body, loc: this.loc(t) };
+    }
+    if (this.at("{")) {
+      return { kind: "block", body: this.parseBlock(), loc: this.loc(t) };
+    }
+    const expr = this.parseExpr();
+    const op = this.peek();
+    if (op.kind === "op" && ["=", "+=", "-=", "*=", "/=", "%="].includes(op.value)) {
+      this.next();
+      const value = this.parseExpr();
+      this.eat(";");
+      return { kind: "assign", target: expr, op: op.value, value, loc: this.loc(t) };
+    }
+    this.eat(";");
+    return { kind: "expr", expr, loc: this.loc(t) };
+  }
+  parseExpr() {
+    return this.parseBinary(0);
+  }
+  precedence(op) {
+    switch (op) {
+      case "||":
+        return 1;
+      case "&&":
+        return 2;
+      case "==":
+      case "!=":
+        return 3;
+      case "<":
+      case "<=":
+      case ">":
+      case ">=":
+        return 4;
+      case "+":
+      case "-":
+        return 5;
+      case "*":
+      case "/":
+      case "%":
+        return 6;
+      default:
+        return -1;
+    }
+  }
+  parseBinary(minPrec) {
+    let left = this.parseUnary();
+    while (true) {
+      const t = this.peek();
+      if (t.kind !== "op") break;
+      const prec = this.precedence(t.value);
+      if (prec < minPrec) break;
+      this.next();
+      const right = this.parseBinary(prec + 1);
+      left = { kind: "binary", op: t.value, left, right, loc: this.loc(t) };
+    }
+    return left;
+  }
+  parseUnary() {
+    const t = this.peek();
+    if (t.kind === "op" && ["-", "!", "mut", "move"].includes(t.value)) {
+      this.next();
+      return { kind: "unary", op: t.value, expr: this.parseUnary(), loc: this.loc(t) };
+    }
+    if (t.kind === "id" && (t.value === "move" || t.value === "mut")) {
+      this.next();
+      return { kind: "unary", op: t.value, expr: this.parseUnary(), loc: this.loc(t) };
+    }
+    return this.parsePostfix();
+  }
+  parsePostfix() {
+    let expr = this.parsePrimary();
+    while (true) {
+      const t = this.peek();
+      if (this.eat("(")) {
+        const args = [], argLocs = [];
+        while (!this.at(")") && this.peek().kind !== "eof") {
+          argLocs.push(this.loc());
+          args.push(this.parseExpr());
+          if (!this.eat(",")) break;
+        }
+        this.expect(")");
+        expr = { kind: "call", callee: expr, args, argLocs, loc: this.loc(t) };
+        continue;
+      }
+      if (this.eat("[")) {
+        const index = this.parseExpr();
+        this.expect("]");
+        expr = { kind: "index", object: expr, index, loc: this.loc(t) };
+        continue;
+      }
+      if (this.at(".") && this.peek(1).kind === "id") {
+        this.next();
+        const name = this.next();
+        expr = { kind: "member", object: expr, name: name.value, nameLoc: this.loc(name), loc: this.loc(t) };
+        continue;
+      }
+      if (expr.kind === "ident" && /^[A-Z]/.test(expr.name) && this.at("{")) {
+        const name = expr.name, nameLoc = expr.loc;
+        this.next();
+        const fields = [];
+        while (!this.at("}") && this.peek().kind !== "eof") {
+          const fn = this.expectId("a field name");
+          this.expect(":", "after the field name");
+          fields.push({ name: fn.value, value: this.parseExpr(), loc: this.loc(fn) });
+          if (!this.eat(",")) break;
+        }
+        this.expect("}");
+        expr = { kind: "structInit", name, nameLoc, fields, loc: nameLoc };
+        continue;
+      }
+      break;
+    }
+    return expr;
+  }
+  parsePrimary() {
+    const t = this.peek();
+    if (t.kind === "num") {
+      this.next();
+      const isFloat = t.value.includes(".") || t.value.includes("e") || t.value.includes("E");
+      return isFloat ? { kind: "float", value: t.value, loc: this.loc(t) } : { kind: "int", value: t.value, loc: this.loc(t) };
+    }
+    if (t.kind === "str") {
+      this.next();
+      return { kind: "str", value: t.value, loc: this.loc(t) };
+    }
+    if (t.kind === "id") {
+      this.next();
+      if (t.value === "true" || t.value === "false") return { kind: "bool", value: t.value === "true", loc: this.loc(t) };
+      if (t.value === "mut" || t.value === "move") {
+        this.err("E003", `\`${t.value}\` must come before a value, not stand alone.`, t, `Write \`${t.value} value\`.`);
+      }
+      return { kind: "ident", name: t.value, loc: this.loc(t) };
+    }
+    if (this.eat("(")) {
+      const e = this.parseExpr();
+      this.expect(")");
+      return e;
+    }
+    if (this.eat("[")) {
+      const items = [];
+      while (!this.at("]") && this.peek().kind !== "eof") {
+        items.push(this.parseExpr());
+        if (!this.eat(",")) break;
+      }
+      this.expect("]");
+      return { kind: "array", items, loc: this.loc(t) };
+    }
+    this.err("E001", `Expected a value, but found ${t.kind === "eof" ? "the end of the file" : `\`${t.value}\``}.`, t, "Put a number, text, name, or `(...)` here.");
+    if (t.kind === "eof") return { kind: "ident", name: "_missing", loc: this.loc(t) };
+    this.next();
+    return { kind: "ident", name: "_missing", loc: this.loc(t) };
+  }
+};
+function parse(source, file) {
+  const { tokens, diagnostics } = tokenize(source, file);
+  const p = new Parser(tokens, file);
+  const program = p.parseProgram();
+  return { program, diagnostics: [...diagnostics, ...p.diagnostics] };
+}
+
+// compiler/src/sema.ts
+var UNKNOWN = "?";
+var STD = {
+  "std.io.print": { params: null, ret: "void", needs: ["Console"], variadic: true },
+  "std.io.println": { params: null, ret: "void", needs: ["Console"], variadic: true },
+  "std.io.input": { params: [], ret: "str", needs: ["Console"] },
+  "std.fs.read": { params: ["str"], ret: "str", needs: ["FileSystem"] },
+  "std.fs.write": { params: ["str", "str"], ret: "bool", needs: ["FileSystem"] },
+  "std.fs.exists": { params: ["str"], ret: "bool", needs: ["FileSystem"] },
+  "std.cli.args": { params: [], ret: "[str]", needs: ["Env"] },
+  "std.env.get": { params: ["str"], ret: "str", needs: ["Env"] },
+  "std.time.now_ms": { params: [], ret: "i64", needs: ["Clock"] },
+  "std.time.sleep": { params: ["i64"], ret: "void", needs: ["Clock"] },
+  "std.random.next": { params: [], ret: "i64", needs: ["Random"] },
+  "std.math.sqrt": { params: ["f64"], ret: "f64", needs: [] },
+  "std.math.floor": { params: ["f64"], ret: "f64", needs: [] },
+  "std.math.ceil": { params: ["f64"], ret: "f64", needs: [] },
+  "std.math.sin": { params: ["f64"], ret: "f64", needs: [] },
+  "std.math.cos": { params: ["f64"], ret: "f64", needs: [] },
+  "std.math.pow": { params: ["f64", "f64"], ret: "f64", needs: [] },
+  "std.math.abs": { params: ["numeric"], ret: "numeric", needs: [] },
+  "std.math.min": { params: ["numeric", "numeric"], ret: "numeric", needs: [] },
+  "std.math.max": { params: ["numeric", "numeric"], ret: "numeric", needs: [] },
+  "std.json.encode_str": { params: ["str"], ret: "str", needs: [] },
+  "std.json.encode_i64": { params: ["i64"], ret: "str", needs: [] },
+  "std.json.encode_f64": { params: ["f64"], ret: "str", needs: [] },
+  "std.json.encode_bool": { params: ["bool"], ret: "str", needs: [] },
+  "std.json.object": { params: ["[str]", "[str]"], ret: "str", needs: [] },
+  "std.json.array": { params: ["[str]"], ret: "str", needs: [] },
+  "std.json.has": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.json.get_str": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.json.get_raw": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.json.get_i64": { params: ["str", "str"], ret: "i64", needs: [] },
+  "std.json.get_f64": { params: ["str", "str"], ret: "f64", needs: [] },
+  "std.json.get_bool": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.json.keys": { params: ["str"], ret: "[str]", needs: [] },
+  "std.regex.is_match": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.regex.find": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.regex.replace": { params: ["str", "str", "str"], ret: "str", needs: [] },
+  "std.http.get": { params: ["str"], ret: "str", needs: ["Network"] },
+  "std.http.post": { params: ["str", "str"], ret: "str", needs: ["Network"] },
+  "std.mem.live_bytes": { params: [], ret: "i64", needs: [] },
+  "std.mem.live_objects": { params: [], ret: "i64", needs: [] }
+};
+var NAMESPACES = /* @__PURE__ */ new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem"]);
+var BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input", "alloc", "free", "raw_alloc", "raw_free"];
+function lev(a, b) {
+  const dp = [];
+  for (let j = 0; j <= b.length; j++) dp[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
+function suggest(name, candidates) {
+  let best;
+  let bestD = 3;
+  for (const c of candidates) {
+    const d = lev(name.toLowerCase(), c.toLowerCase());
+    if (d < bestD) {
+      bestD = d;
+      best = c;
+    }
+  }
+  return best;
+}
+function typeName(t) {
+  return t === UNKNOWN ? "unknown" : t;
+}
+var Sema = class {
+  diags = [];
+  funcs = /* @__PURE__ */ new Map();
+  structs = /* @__PURE__ */ new Map();
+  classes = /* @__PURE__ */ new Map();
+  enums = /* @__PURE__ */ new Map();
+  settings = { allocator: "default", frameLimit: 0, allocFn: null, freeFn: null };
+  exprTy = /* @__PURE__ */ new Map();
+  callRes = /* @__PURE__ */ new Map();
+  memberRes = /* @__PURE__ */ new Map();
+  identRes = /* @__PURE__ */ new Map();
+  regDiags = [];
+  report = false;
+  lint = false;
+  changed = false;
+  cur = null;
+  scopes = [];
+  declared = [];
+  classDrafts = /* @__PURE__ */ new Map();
+  methodWork = [];
+  tests = [];
+  inUnchecked = 0;
+  deferStack = [];
+  constructor(program, opts = {}) {
+    this.lint = !!opts.lint;
+    this.readSettings(program);
+    this.register(program);
+    for (let pass = 0; pass < 6; pass++) {
+      this.changed = false;
+      this.runPass(false);
+      if (!this.changed) break;
+    }
+    this.finalizeSigs();
+    this.checkOverrides();
+    this.runPass(true);
+    this.diags = [...this.regDiags, ...this.diags];
+  }
+  // ---------- settings ----------
+  readSettings(program) {
+    let seen = false;
+    for (const d of program.decls) {
+      if (d.kind !== "settings") continue;
+      if (d.group !== "gc") {
+        this.regError("E130", `Noctis has no settings group named \`${d.group}\`.`, d.loc, "Use `settings gc { ... }`.");
+        continue;
+      }
+      if (seen) this.regError("E021", "This file has two `settings gc` blocks.", d.loc, "Keep one `settings gc` block.");
+      seen = true;
+      for (const en of d.entries) {
+        if (en.key === "allocator") {
+          const vals = ["default", "frame", "pool", "custom", "c"];
+          if (!vals.includes(en.value)) this.regError("E131", `Unknown allocator \`${en.value}\`.`, en.loc, "Use `default`, `frame`, `pool`, `custom`, or `c`.");
+          else this.settings.allocator = en.value;
+        } else if (en.key === "frame_limit") {
+          const n = Number(en.value.replace(/_/g, ""));
+          if (!Number.isFinite(n) || n < 0) this.regError("E132", "`frame_limit` needs a whole number of bytes.", en.loc, "Write a non-negative number, such as `frame_limit: 1048576`.");
+          else this.settings.frameLimit = Math.floor(n);
+        } else if (en.key === "alloc") {
+          this.settings.allocFn = en.value;
+        } else if (en.key === "free") {
+          this.settings.freeFn = en.value;
+        } else {
+          this.regError("E133", `Unknown setting \`${en.key}\`.`, en.loc, "Settings are `allocator`, `frame_limit`, `alloc`, and `free`.");
+        }
+      }
+    }
+  }
+  // ---------- registration ----------
+  regError(code, message, loc, fix, phase = "type") {
+    this.regDiags.push(diag(code, message, loc, fix, phase));
+  }
+  error(code, message, loc, fix, phase = "type", severity = "error") {
+    if (this.report) this.diags.push(diag(code, message, loc, fix, phase, severity));
+  }
+  makeMethod(decl, owner, kind) {
+    const hasSelf = decl.params.length > 0 && decl.params[0].name === "self";
+    const paramDecls = hasSelf ? decl.params.slice(1) : decl.params;
+    return {
+      decl,
+      name: decl.name,
+      params: paramDecls.map((p) => p.ty ?? UNKNOWN),
+      returnType: decl.returnType ?? UNKNOWN,
+      implOwner: owner,
+      lenient: !decl.strict,
+      needs: decl.needs,
+      fails: decl.fails
+    };
+  }
+  register(program) {
+    const takeName = (name, loc, what) => {
+      if (this.funcs.has(name) || this.structs.has(name) || this.classes.has(name) || this.enums.has(name)) {
+        this.regError("E020", `The name \`${name}\` is already used in this program.`, loc, `Rename this ${what} or the earlier declaration.`);
+        return false;
+      }
+      return true;
+    };
+    for (const d of program.decls) {
+      if (d.kind === "import" || d.kind === "fileNeeds") continue;
+      if (d.kind === "test") {
+        this.tests.push(d);
+        continue;
+      }
+      if (d.kind === "enum") {
+        if (!takeName(d.name, d.loc, "enum")) continue;
+        const seen = /* @__PURE__ */ new Set();
+        for (const v of d.variants) {
+          if (seen.has(v)) this.regError("E021", `The enum \`${d.name}\` lists \`${v}\` twice.`, d.loc, "Remove the duplicate variant.");
+          seen.add(v);
+        }
+        this.enums.set(d.name, { decl: d });
+        continue;
+      }
+      if (d.kind === "func") {
+        if (!takeName(d.name, d.loc, "function")) continue;
+        const lenient = !d.strict || d.name === "main";
+        if (d.name === "main" && d.params.length > 0) {
+          this.regError("E037", "The entry point `main` takes no parameters.", d.loc, "Use `std.cli.args()` to read command line arguments.");
+        }
+        this.funcs.set(d.name, {
+          decl: d,
+          name: d.name,
+          params: d.params.map((p) => p.ty ?? UNKNOWN),
+          returnType: d.returnType ?? UNKNOWN,
+          lenient,
+          needs: d.needs,
+          fails: d.fails
+        });
+        continue;
+      }
+      if (d.kind === "struct") {
+        if (!takeName(d.name, d.loc, "struct")) continue;
+        const fieldMap = /* @__PURE__ */ new Map();
+        const fields = [];
+        for (const f of d.fields) {
+          if (fieldMap.has(f.name)) {
+            this.regError("E021", `The struct \`${d.name}\` has two fields named \`${f.name}\`.`, f.loc, "Rename one field.");
+            continue;
+          }
+          const info = { name: f.name, ty: f.ty, owner: d.name };
+          fieldMap.set(f.name, info);
+          fields.push(info);
+        }
+        const methods = /* @__PURE__ */ new Map();
+        const methodOrder = [];
+        for (const m of d.methods) {
+          if (m.name === "new") {
+            this.regError("E032", `A struct does not have a constructor.`, m.loc, `Use a value literal, for example \`${d.name} { ... }\`.`);
+            continue;
+          }
+          if (methods.has(m.name)) {
+            this.regError("E021", `The struct \`${d.name}\` has two methods named \`${m.name}\`.`, m.loc, "Rename one method.");
+            continue;
+          }
+          const info = this.makeMethod(m, d.name, "struct");
+          methods.set(m.name, info);
+          methodOrder.push(m.name);
+          this.methodWork.push({ kind: "struct", owner: d.name, info });
+        }
+        this.structs.set(d.name, { decl: d, fields, fieldMap, methods, methodOrder });
+        continue;
+      }
+      if (d.kind === "class") {
+        if (!takeName(d.name, d.loc, "class")) continue;
+        const ownFields = [];
+        const seenF = /* @__PURE__ */ new Set();
+        for (const f of d.fields) {
+          if (seenF.has(f.name)) {
+            this.regError("E021", `The class \`${d.name}\` has two fields named \`${f.name}\`.`, f.loc, "Rename one field.");
+            continue;
+          }
+          seenF.add(f.name);
+          ownFields.push({ name: f.name, ty: f.ty, owner: d.name });
+        }
+        const ownMethods = [];
+        let ownCtor = null;
+        const seenM = /* @__PURE__ */ new Set();
+        for (const m of d.methods) {
+          if (seenM.has(m.name)) {
+            this.regError("E021", `The class \`${d.name}\` has two methods named \`${m.name}\`.`, m.loc, "Rename one method.");
+            continue;
+          }
+          seenM.add(m.name);
+          const info = this.makeMethod(m, d.name, "class");
+          if (m.name === "new") {
+            ownCtor = info;
+            this.methodWork.push({ kind: "class", owner: d.name, info });
+          } else {
+            ownMethods.push(info);
+            this.methodWork.push({ kind: "class", owner: d.name, info });
+          }
+        }
+        this.classDrafts.set(d.name, { decl: d, ownFields, ownMethods, ownCtor });
+      }
+    }
+    for (const name of this.classDrafts.keys()) this.resolveClass(name, []);
+  }
+  resolveClass(name, stack) {
+    const existing = this.classes.get(name);
+    if (existing) return existing;
+    const draft = this.classDrafts.get(name);
+    if (!draft) return void 0;
+    if (stack.includes(name)) {
+      this.regError("E053", `The class \`${name}\` inherits from itself.`, draft.decl.loc, "Remove the inheritance cycle.");
+      return void 0;
+    }
+    let parentInfo;
+    const ext = draft.decl.extends;
+    if (ext) {
+      if (this.classDrafts.has(ext)) {
+        parentInfo = this.resolveClass(ext, [...stack, name]);
+      } else {
+        this.regError("E022", `The class \`${name}\` extends \`${ext}\`, but there is no class \`${ext}\`.`, draft.decl.loc, "Declare the base class, or extend an existing class.");
+      }
+    }
+    const fields = parentInfo ? parentInfo.fields.map((f) => ({ ...f })) : [];
+    const fieldMap = new Map(fields.map((f) => [f.name, f]));
+    for (const f of draft.ownFields) {
+      if (fieldMap.has(f.name)) {
+        this.regError("E021", `The field \`${f.name}\` already exists in a base class.`, this.fieldLoc(draft.decl, f.name), "Use another field name, or remove this field.");
+        continue;
+      }
+      fields.push(f);
+      fieldMap.set(f.name, f);
+    }
+    const methods = new Map(parentInfo ? parentInfo.methods : []);
+    const vtableOrder = parentInfo ? [...parentInfo.vtableOrder] : [];
+    for (const m of draft.ownMethods) {
+      if (!methods.has(m.name)) vtableOrder.push(m.name);
+      methods.set(m.name, m);
+    }
+    const info = {
+      decl: draft.decl,
+      parent: parentInfo ? parentInfo.decl.name : null,
+      fields,
+      fieldMap,
+      methods,
+      vtableOrder,
+      ctorOwn: draft.ownCtor
+    };
+    this.classes.set(name, info);
+    return info;
+  }
+  fieldLoc(decl, name) {
+    return decl.fields.find((f) => f.name === name)?.loc ?? decl.loc;
+  }
+  effectiveCtor(name) {
+    let cur = this.classes.get(name);
+    const seen = /* @__PURE__ */ new Set();
+    while (cur && !seen.has(cur.decl.name)) {
+      seen.add(cur.decl.name);
+      if (cur.ctorOwn) return cur.ctorOwn;
+      cur = cur.parent ? this.classes.get(cur.parent) : void 0;
+    }
+    return null;
+  }
+  finalizeSigs() {
+    const done = /* @__PURE__ */ new Set();
+    const fix = (sig) => {
+      if (done.has(sig)) return;
+      done.add(sig);
+      for (let i = 0; i < sig.params.length; i++) if (sig.params[i] === UNKNOWN) sig.params[i] = "i64";
+      if (sig.returnType === UNKNOWN) sig.returnType = "void";
+    };
+    for (const f of this.funcs.values()) fix(f);
+    for (const w of this.methodWork) fix(w.info);
+    if (this.settings.allocator === "frame") {
+      for (const f of this.funcs.values()) {
+        if (!f.decl.isExtern && f.returnType === "raw") {
+          this.regError("E141", `\`${f.name}\` returns a raw buffer while \`settings gc\` uses the frame allocator.`, f.decl.loc, "Frame buffers are freed when the function exits; use the default allocator or `pool` for returned buffers.");
+        }
+      }
+    }
+    if (this.settings.allocator === "custom") {
+      const a = this.settings.allocFn ? this.funcs.get(this.settings.allocFn) : void 0;
+      const fr = this.settings.freeFn ? this.funcs.get(this.settings.freeFn) : void 0;
+      if (!a || !fr) {
+        this.regError("E142", "`settings gc { allocator: custom }` needs `alloc:` and `free:` functions.", this.funcs.get("main")?.decl.loc ?? { line: 1, col: 1, endCol: 1 }, "Write functions such as `fn my_alloc(n: i64) -> raw` and `fn my_free(p: raw)`, and name them in the settings block.");
+      } else {
+        if (a.params.length !== 1 || a.params[0] !== "i64" || a.returnType !== "raw") this.regError("E142", `\`${a.name}\` must have signature \`(i64) -> raw\` to be the allocator.`, a.decl.loc, "Write `fn my_alloc(n: i64) -> raw`.");
+        if (fr.params.length !== 1 || fr.params[0] !== "raw" || fr.returnType !== "void" && fr.returnType !== UNKNOWN) this.regError("E142", `\`${fr.name}\` must have signature \`(raw) -> void\` to be the deallocator.`, fr.decl.loc, "Write `fn my_free(p: raw)`.");
+      }
+    }
+    const abi = /* @__PURE__ */ new Set(["i64", "f64", "bool", "cstr", "void"]);
+    for (const f of this.funcs.values()) {
+      const d = f.decl;
+      if (!d.isExtern && !d.isExport) continue;
+      d.params.forEach((p, i) => {
+        const ty = f.params[i] ?? "i64";
+        if (!abi.has(ty)) this.regError("E095", `\`${ty}\` cannot cross the C boundary in \`${d.name}\`.`, p.loc, "Use `cstr`, `i64`, `f64`, or `bool`. A `str` argument converts to `cstr` automatically at the call.");
+      });
+      if (d.isExport && !abi.has(f.returnType)) {
+        this.regError("E095", `\`${f.returnType}\` cannot be returned across the C boundary from \`${d.name}\`.`, d.loc, "Return `cstr`, `i64`, `f64`, `bool`, or nothing.");
+      }
+    }
+  }
+  checkOverrides() {
+    for (const w of this.methodWork) {
+      if (w.kind !== "class") continue;
+      const cls = this.classes.get(w.owner);
+      if (!cls || !cls.parent) continue;
+      const parent = this.classes.get(cls.parent);
+      const base = parent?.methods.get(w.info.name);
+      if (!base || base === w.info) continue;
+      if (base.params.length !== w.info.params.length) {
+        this.error("E033", `The method \`${w.info.name}\` in \`${cls.decl.name}\` has ${w.info.params.length} parameter(s), but the base method in \`${parent.decl.name}\` has ${base.params.length}.`, w.info.decl.loc, "Give the override the same number of parameters as the base method.", "type");
+      }
+    }
+  }
+  // ---------- passes ----------
+  runPass(report) {
+    this.report = report;
+    for (const info of this.funcs.values()) {
+      const d = info.decl;
+      this.analyzeFn({
+        kind: "func",
+        owner: "",
+        name: d.name,
+        sig: info,
+        paramDecls: d.params,
+        lenient: info.lenient,
+        needs: d.needs,
+        fails: d.fails,
+        selfType: null
+      });
+    }
+    for (const w of this.methodWork) {
+      const info = w.info;
+      const hasSelf = info.decl.params.length > 0 && info.decl.params[0].name === "self";
+      const paramDecls = hasSelf ? info.decl.params.slice(1) : info.decl.params;
+      this.analyzeFn({
+        kind: w.kind,
+        owner: w.owner,
+        name: info.name,
+        sig: info,
+        paramDecls,
+        lenient: info.lenient,
+        needs: info.needs,
+        fails: info.fails,
+        selfType: w.owner
+      });
+    }
+    for (const t of this.tests) {
+      const sig = { params: [], returnType: "void" };
+      this.analyzeFn({
+        kind: "test",
+        owner: "",
+        name: `test "${t.name}"`,
+        sig,
+        paramDecls: [],
+        lenient: true,
+        needs: [],
+        fails: [],
+        selfType: null,
+        bodyOverride: t.body
+      });
+    }
+  }
+  analyzeFn(st) {
+    this.cur = st;
+    this.scopes = [/* @__PURE__ */ new Map()];
+    this.declared = [];
+    if (st.selfType) {
+      const sv = { ty: st.selfType, isConst: true, moved: false, loc: { line: 0, col: 0, endCol: 0 }, used: true };
+      this.scopes[0].set("self", sv);
+    }
+    st.paramDecls.forEach((p, i) => {
+      const v = { ty: st.sig.params[i] ?? UNKNOWN, isConst: false, moved: false, loc: p.loc, used: true };
+      this.scopes[0].set(p.name, v);
+    });
+    const decl = st.kind === "test" ? null : st.sig.decl;
+    const body = st.bodyOverride ?? decl.body;
+    this.analyzeBlock(body, false);
+    if (this.report && this.lint) {
+      for (const d of this.declared) {
+        if (!d.v.used && !d.name.startsWith("_")) {
+          this.diags.push(diag("W001", `The variable \`${d.name}\` is never used.`, d.v.loc, "Remove it, or use it.", "type", "warning"));
+        }
+      }
+    }
+    this.cur = null;
+  }
+  // ---------- scopes ----------
+  pushScope() {
+    this.scopes.push(/* @__PURE__ */ new Map());
+  }
+  popScope() {
+    this.scopes.pop();
+  }
+  snapshotFreed() {
+    const m = /* @__PURE__ */ new Map();
+    for (const sc of this.scopes) for (const v of sc.values()) m.set(v, !!v.freed);
+    return m;
+  }
+  restoreFreed(snap) {
+    for (const sc of this.scopes) for (const v of sc.values()) v.freed = snap.get(v) ?? false;
+  }
+  unionFreed(a, b) {
+    for (const sc of this.scopes) for (const v of sc.values()) v.freed = !!a.get(v) || !!b.get(v);
+  }
+  lookup(name) {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const v = this.scopes[i].get(name);
+      if (v) return v;
+    }
+    return void 0;
+  }
+  declare(name, ty, isConst, loc) {
+    const scope = this.scopes[this.scopes.length - 1];
+    if (scope.has(name)) {
+      this.error("E021", `The variable \`${name}\` is already declared in this block.`, loc, "Use another name, or assign to the existing variable.");
+    }
+    const v = { ty, isConst, moved: false, loc, used: false, freed: false };
+    scope.set(name, v);
+    this.declared.push({ name, v });
+  }
+  // ---------- type helpers ----------
+  isSubclass(sub, sup) {
+    if (sub === sup) return true;
+    let cur = this.classes.get(sub);
+    const seen = /* @__PURE__ */ new Set();
+    while (cur && cur.parent && !seen.has(cur.parent)) {
+      if (cur.parent === sup) return true;
+      seen.add(cur.parent);
+      cur = this.classes.get(cur.parent);
+    }
+    return false;
+  }
+  compatible(expected, actual) {
+    if (expected === UNKNOWN || actual === UNKNOWN) return true;
+    if (expected === actual) return true;
+    if (expected === "f64" && actual === "i64") return true;
+    if (expected === "cstr" && actual === "str") return true;
+    if (expected === "str" && actual === "cstr") return true;
+    if (tyIsList(expected) && tyIsList(actual)) {
+      const e = tyListElem(expected), a = tyListElem(actual);
+      return e === a || e === UNKNOWN || a === UNKNOWN;
+    }
+    if (this.classes.has(expected) && this.classes.has(actual)) return this.isSubclass(actual, expected);
+    return false;
+  }
+  expectType(actual, expected, loc, context, expr) {
+    if (expected === "numeric" || expected === void 0) return;
+    if (actual === "void" && expected !== "void" && expected !== UNKNOWN) {
+      this.error("E030", `This expression returns nothing, so it cannot be used for ${context}.`, loc, "Remove it from here, or use a function that returns a value.", "type");
+      return;
+    }
+    if (expr && expr.kind === "array" && tyIsList(expected)) {
+      const elem = tyListElem(expected);
+      let bad = null;
+      for (const it of expr.items) {
+        const t = this.exprTy.get(it) ?? UNKNOWN;
+        if (!this.compatible(elem, t)) {
+          bad = { loc: it.loc, ty: t };
+          break;
+        }
+      }
+      if (!bad) {
+        this.exprTy.set(expr, expected);
+        if (this.report) this.memberRes.size;
+        return;
+      }
+      if (this.report) {
+        this.error("E030", `This list holds a value of type \`${typeName(bad.ty)}\`, but \`${expected}\` needs \`${elem}\`.`, bad.loc, this.fixHint(elem, bad.ty), "type");
+      }
+      return;
+    }
+    if (this.compatible(expected, actual)) return;
+    if (!this.report) return;
+    this.error("E030", `Cannot use a value of type \`${typeName(actual)}\` for ${context}. It needs type \`${expected}\`.`, loc, this.fixHint(expected, actual), "type");
+  }
+  fixHint(expected, actual) {
+    if (expected === "str" && ["i64", "f64", "bool"].includes(actual)) return "Convert it with `str(value)`.";
+    if (expected === "f64" && actual === "str") return "Convert it with `float(value)`.";
+    if (expected === "i64" && actual === "f64") return "Convert it with `int(value)`, or declare the value as `float`.";
+    if (expected === "i64" && actual === "str") return "Convert it with `int(value)`.";
+    if (expected === "bool") return "Write a true or false test, such as `x > 0`.";
+    if (tyIsList(expected)) return `Make a list of type \`${expected}\`.`;
+    if (this.classes.has(expected) && this.classes.has(actual)) return `Use a \`${expected}\` value, or make \`${actual}\` extend \`${expected}\`.`;
+    return void 0;
+  }
+  inferList(expr) {
+    return this.inferExpr(expr);
+  }
+  // ---------- statements ----------
+  analyzeBlock(block, newScope) {
+    if (newScope) this.pushScope();
+    this.deferStack.push([]);
+    for (const s of block.stmts) this.analyzeStmt(s);
+    const defers = this.deferStack.pop();
+    for (const name of defers) {
+      const v = this.lookup(name);
+      if (v) v.freed = true;
+    }
+    if (newScope) this.popScope();
+  }
+  analyzeStmt(s) {
+    const st = this.cur;
+    switch (s.kind) {
+      case "let": {
+        let ty = s.ty;
+        if (s.value) {
+          const vt = this.inferExpr(s.value);
+          if (ty) this.expectType(vt, ty, s.value.loc, `the value of \`${s.name}\``, s.value);
+          else ty = vt;
+        }
+        ty = ty ?? "i64";
+        if (ty === "void") {
+          this.error("E030", `The value for \`${s.name}\` returns nothing.`, s.value?.loc ?? s.loc, "Use a function that returns a value, or remove `let` and call it as a statement.", "type");
+          ty = "i64";
+        }
+        if (tyIsList(ty) && this.structs.has(tyListElem(ty))) {
+          this.error("E030", `A list of struct values is not supported in Noctis 0.1.`, s.loc, "Use a class, or keep separate lists for the fields.", "type");
+        }
+        this.declare(s.name, ty, s.isConst, s.nameLoc);
+        return;
+      }
+      case "assign": {
+        const t = s.target;
+        const vt = this.inferExpr(s.value);
+        let tt;
+        const targetLocal = t.kind === "ident" ? this.lookup(t.name) : void 0;
+        if (t.kind === "ident" && targetLocal) {
+          targetLocal.used = true;
+          tt = targetLocal.ty;
+          this.exprTy.set(t, tt);
+          this.identRes.set(t, { kind: "local", ty: tt, name: t.name });
+        } else {
+          tt = this.inferExpr(t);
+        }
+        if (s.op === "+=") {
+          if (tt === "str") {
+            if (["str", "i64", "f64", "bool"].includes(vt)) {
+            } else this.expectType(vt, tt, s.value.loc, "this addition", s.value);
+          } else {
+            this.expectType(vt, tt, s.value.loc, `this \`${s.op}\` assignment`, s.value);
+            if (tt === "bool" || tt === "str") this.error("E030", `The operator \`${s.op}\` does not work on \`${tt}\`.`, s.loc, "Use `=` for this type.");
+          }
+        } else if (["-=", "*=", "/=", "%="].includes(s.op)) {
+          if (!(tt === "i64" || tt === "f64")) this.error("E030", `The operator \`${s.op}\` needs a number, but the left side has type \`${typeName(tt)}\`.`, s.loc, "Use `=` for this type.");
+          else this.expectType(vt, tt, s.value.loc, `this \`${s.op}\` assignment`, s.value);
+          if (s.op === "%=" && tt === "f64") this.error("E030", "The operator `%=` works on whole numbers only.", s.loc, "Use `int()` on the values first.");
+        } else {
+          this.expectType(vt, tt, s.value.loc, "this assignment", s.value);
+        }
+        if (t.kind === "ident") {
+          const v = this.lookup(t.name);
+          if (v) {
+            if (v.isConst) this.error("E051", `Cannot assign to \`${t.name}\` because it is a constant.`, t.loc, `Remove \`const\` from the declaration, or use another name.`, "ownership");
+            if (v.moved) this.error("E050", `\`${t.name}\` was moved and cannot be used again.`, t.loc, `Do not use \`move\` on \`${t.name}\`, or declare a new variable.`, "ownership");
+            if (v.freed) {
+              if (s.op === "=") v.freed = false;
+              else this.error("E120", `\`${t.name}\` was freed and cannot be used here.`, t.loc, "Assign a new buffer with `=` before using it again.", "ownership");
+            }
+          } else if (!(st.selfType && this.fieldOf(st.selfType, t.name))) {
+            this.error("E036", `Noctis does not know the name \`${t.name}\`.`, t.loc, this.undefinedHint(t.name));
+          }
+        } else if (t.kind === "index") {
+          const ot = this.exprTy.get(t.object) ?? UNKNOWN;
+          if (ot === "str") this.error("E030", "Text values cannot be changed in place.", t.loc, "Build a new text value with `+`.");
+        }
+        return;
+      }
+      case "expr":
+        this.inferExpr(s.expr);
+        return;
+      case "return": {
+        if (s.value) {
+          const vt = this.inferExpr(s.value);
+          if (st.sig.returnType === UNKNOWN) {
+            if (vt !== UNKNOWN) {
+              st.sig.returnType = vt;
+              this.changed = true;
+            }
+          } else if (st.sig.returnType === "void") {
+            this.error("E030", `\`${st.name}\` returns nothing, so \`return\` cannot have a value.`, s.loc, "Remove the value after `return`.");
+            this.exprTy.set(s.value, vt);
+          } else {
+            this.expectType(vt, st.sig.returnType, s.value.loc, `the return value of \`${st.name}\``, s.value);
+          }
+        } else if (st.sig.returnType === UNKNOWN) {
+          st.sig.returnType = "void";
+          this.changed = true;
+        } else if (st.sig.returnType !== "void") {
+          this.error("E030", `\`${st.name}\` must return a value of type \`${st.sig.returnType}\`.`, s.loc, "Add a value after `return`.");
+        }
+        return;
+      }
+      case "if": {
+        const ct = this.inferExpr(s.cond);
+        this.expectType(ct, "bool", s.cond.loc, "the condition of `if`", s.cond);
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.then, true);
+        const afterThen = this.snapshotFreed();
+        this.restoreFreed(before);
+        if (s.else) {
+          if (s.else.kind === "block") this.analyzeBlock(s.else, true);
+          else this.analyzeStmt(s.else);
+        }
+        const afterElse = this.snapshotFreed();
+        this.unionFreed(afterThen, afterElse);
+        return;
+      }
+      case "while": {
+        const ct = this.inferExpr(s.cond);
+        this.expectType(ct, "bool", s.cond.loc, "the condition of `while`", s.cond);
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, true);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        return;
+      }
+      case "forRange": {
+        const a = this.inferExpr(s.start);
+        const b = this.inferExpr(s.end);
+        this.expectType(a, "i64", s.start.loc, "the start of the range", s.start);
+        this.expectType(b, "i64", s.end.loc, "the end of the range", s.end);
+        this.pushScope();
+        const v = { ty: "i64", isConst: true, moved: false, loc: s.varLoc, used: true };
+        this.scopes[this.scopes.length - 1].set(s.varName, v);
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, false);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        this.popScope();
+        return;
+      }
+      case "forEach": {
+        const it = this.inferExpr(s.iterable);
+        let elem = UNKNOWN;
+        if (tyIsList(it)) elem = tyListElem(it);
+        else if (it !== UNKNOWN) {
+          this.error("E030", `A \`for ... in\` loop needs a list, but this has type \`${typeName(it)}\`.`, s.iterable.loc, "Use `for i in 0..len(text)` for text, or loop over a list.");
+        }
+        this.pushScope();
+        const v = { ty: elem, isConst: true, moved: false, loc: s.varLoc, used: true };
+        this.scopes[this.scopes.length - 1].set(s.varName, v);
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, false);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        this.popScope();
+        return;
+      }
+      case "break":
+      case "continue":
+        return;
+      case "fail": {
+        if (s.value) {
+          if (s.value.kind === "ident") {
+            this.exprTy.set(s.value, "str");
+          } else {
+            const vt = this.inferExpr(s.value);
+            this.expectType(vt, "str", s.value.loc, "the message of `fail`", s.value);
+          }
+        }
+        if (!st.lenient && st.fails.length === 0) {
+          this.error("E041", `\`${st.name}\` uses \`fail\`, but its header does not list a failure.`, s.loc, "Add `fails ErrorName` to the function header, or remove `fail`.", "effect");
+        }
+        return;
+      }
+      case "block": {
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, true);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        return;
+      }
+      case "defer": {
+        const inner = s.stmt;
+        const okShape = inner.kind === "expr" && inner.expr.kind === "call" && inner.expr.callee.kind === "ident" && inner.expr.callee.name === "free" && inner.expr.args.length === 1 && inner.expr.args[0].kind === "ident";
+        if (!okShape) {
+          this.error("E122", "`defer` supports `defer free(buffer)` in Noctis 0.1.", s.loc, "Write `defer free(buffer)` to free a raw buffer on every exit from this block.");
+          if (inner.kind === "expr") this.inferExpr(inner.expr);
+          return;
+        }
+        const call = inner.expr;
+        const name = call.args[0].name;
+        const v = this.lookup(name);
+        if (!v) {
+          this.error("E036", `Noctis does not know the name \`${name}\`.`, call.args[0].loc, this.undefinedHint(name));
+          return;
+        }
+        v.used = true;
+        if (v.ty !== "raw") this.error("E125", `\`free\` needs a raw buffer, but \`${name}\` has type \`${typeName(v.ty)}\`.`, call.args[0].loc, "Use `defer free` only on a buffer from `alloc`.");
+        if (v.freed) this.error("E120", `\`${name}\` was freed and cannot be used here.`, call.args[0].loc, "Remove the earlier `free`.", "ownership");
+        if (this.deferStack[this.deferStack.length - 1].includes(name)) this.error("E121", `\`${name}\` already has a deferred free in this block.`, s.loc, "Remove the second `defer free`.", "ownership");
+        this.deferStack[this.deferStack.length - 1].push(name);
+        this.callRes.set(call, { kind: "builtin", name: "free" });
+        this.exprTy.set(call, "void");
+        return;
+      }
+      case "unchecked": {
+        this.inUnchecked++;
+        this.analyzeBlock(s.body, true);
+        this.inUnchecked--;
+        return;
+      }
+      case "arena": {
+        const before = this.snapshotFreed();
+        this.analyzeBlock(s.body, true);
+        const after = this.snapshotFreed();
+        this.restoreFreed(before);
+        this.unionFreed(before, after);
+        return;
+      }
+    }
+  }
+  // ---------- expressions ----------
+  fieldOf(owner, name) {
+    return this.classes.get(owner)?.fieldMap.get(name) ?? this.structs.get(owner)?.fieldMap.get(name);
+  }
+  undefinedHint(name) {
+    const st = this.cur;
+    if (st?.selfType) {
+      const f = this.fieldOf(st.selfType, name);
+      if (f) return void 0;
+    }
+    const names = [];
+    for (const sc of this.scopes) for (const k of sc.keys()) names.push(k);
+    if (st?.selfType) for (const f of this.classes.get(st.selfType)?.fields ?? this.structs.get(st.selfType)?.fields ?? []) names.push(f.name);
+    for (const k of this.funcs.keys()) names.push(k);
+    for (const b of BUILTIN_NAMES) names.push(b);
+    const s = suggest(name, names);
+    if (s) return `Did you mean \`${s}\`?`;
+    return "Declare it with `let` first, or check the spelling.";
+  }
+  pathOf(expr) {
+    if (expr.kind === "ident" && expr.name === "std") return "std";
+    if (expr.kind === "member") {
+      const base = this.pathOf(expr.object);
+      if (base) return base + "." + expr.name;
+    }
+    return null;
+  }
+  inferExpr(e) {
+    const st = this.cur;
+    let ty = UNKNOWN;
+    switch (e.kind) {
+      case "int":
+        ty = "i64";
+        break;
+      case "float":
+        ty = "f64";
+        break;
+      case "str":
+        ty = "str";
+        break;
+      case "bool":
+        ty = "bool";
+        break;
+      case "ident": {
+        const v = this.lookup(e.name);
+        if (v) {
+          v.used = true;
+          if (v.freed) {
+            this.error("E120", `\`${e.name}\` was freed and cannot be used here.`, e.loc, "Do not use a buffer after `free`. Allocate a new one, or remove the `free`.", "ownership");
+          }
+          if (v.moved) {
+            const isMoveOperand = false;
+            this.error("E050", `\`${e.name}\` was moved and cannot be used again.`, e.loc, `Remove \`move\` from the earlier use, or declare a new variable.`, "ownership");
+            this.identRes.set(e, { kind: "local", ty: v.ty, name: e.name });
+          } else {
+            this.identRes.set(e, { kind: "local", ty: v.ty, name: e.name });
+          }
+          ty = v.ty;
+        } else if (st.selfType && e.name === "self") {
+          this.identRes.set(e, { kind: "self", ty: st.selfType });
+          ty = st.selfType;
+        } else if (st.selfType && this.fieldOf(st.selfType, e.name)) {
+          const f = this.fieldOf(st.selfType, e.name);
+          this.identRes.set(e, { kind: "selfField", ty: f.ty, name: e.name });
+          ty = f.ty;
+        } else if (e.name === "std") {
+          this.error("E034", "`std` is a namespace, not a value.", e.loc, "Use a function such as `std.io.print(...)`.");
+        } else if (this.funcs.has(e.name)) {
+          this.error("E035", `\`${e.name}\` is a function. Functions are not values in Noctis 0.1.`, e.loc, `Call it: \`${e.name}(...)\`.`);
+        } else if (this.classes.has(e.name) || this.structs.has(e.name) || this.enums.has(e.name)) {
+          this.error("E035", `\`${e.name}\` is a type, not a value.`, e.loc, this.classes.has(e.name) ? `Make a value with \`${e.name}(...)\`.` : `Make a value with \`${e.name} { ... }\`.`);
+        } else if (BUILTIN_NAMES.includes(e.name)) {
+          this.error("E035", `\`${e.name}\` is a built-in function. Call it with arguments.`, e.loc, `Write \`${e.name}(...)\`.`);
+        } else {
+          this.error("E036", `Noctis does not know the name \`${e.name}\`.`, e.loc, this.undefinedHint(e.name));
+          this.identRes.set(e, { kind: "local", ty: UNKNOWN, name: e.name });
+        }
+        break;
+      }
+      case "member": {
+        const path = this.pathOf(e);
+        if (path === "std" || path?.startsWith("std.")) {
+          if (NAMESPACES.has(path)) {
+            this.memberRes.set(e, { kind: "ns", path });
+            ty = `ns:${path}`;
+          } else if (STD[path]) {
+            this.error("E034", `\`${path}\` is a function. Call it with arguments.`, e.loc, `Write \`${path}(...)\`.`);
+            ty = `ns:${path}`;
+          } else {
+            const s = suggest(path, Object.keys(STD));
+            this.error("E034", `Noctis has no standard function named \`${path}\`.`, e.loc, s ? `Did you mean \`${s}\`?` : "Check the name in `noctis guide`.");
+            ty = UNKNOWN;
+          }
+          break;
+        }
+        if (e.object.kind === "ident" && this.enums.has(e.object.name) && !this.lookup(e.object.name)) {
+          const en = this.enums.get(e.object.name);
+          const idx = en.decl.variants.indexOf(e.name);
+          if (idx < 0) {
+            this.error("E031", `The enum \`${en.decl.name}\` has no variant \`${e.name}\`.`, e.loc, `Use one of: ${en.decl.variants.join(", ")}.`);
+          } else {
+            this.memberRes.set(e, { kind: "enumVariant", index: idx });
+            ty = "i64";
+          }
+          break;
+        }
+        const ot = this.inferExpr(e.object);
+        if (ot === "str" || tyIsList(ot)) {
+          if (e.name === "len") {
+            this.memberRes.set(e, { kind: "lenProp" });
+            ty = "i64";
+          } else if (["push", "pop", "len"].includes(e.name) && tyIsList(ot)) {
+            this.error("E035", `\`${e.name}\` is a method. Call it: \`${e.name}(...)\`.`, e.loc, `Write \`.${e.name}()\`.`);
+          } else if (e.name === "len") {
+            this.error("E035", "`len` is a method. Call it: `len()`.", e.loc, "Write `.len()`.");
+          } else {
+            const hint = e.name === "length" || e.name === "size" ? "Use `len(value)`." : `Text and lists have these members: len, ${ot === "str" ? "(none)" : "push, pop"}.`;
+            this.error("E033", `\`${typeName(ot)}\` has no member named \`${e.name}\`.`, e.loc, hint);
+          }
+          break;
+        }
+        if (ot === "cstr") {
+          this.error("E033", "`cstr` has no members in Noctis 0.1.", e.loc, "Convert it with `str(value)` first.");
+          break;
+        }
+        const ownerInfo = this.classes.get(ot) ?? this.structs.get(ot);
+        if (ownerInfo) {
+          const f = ownerInfo.fieldMap.get(e.name);
+          if (f) {
+            this.memberRes.set(e, { kind: "field", owner: ot, field: e.name, ownerKind: this.classes.has(ot) ? "class" : "struct" });
+            ty = f.ty;
+          } else if (ownerInfo.methods.has(e.name)) {
+            this.error("E035", `\`${e.name}\` is a method. Call it: \`${e.name}(...)\`.`, e.loc, `Write \`.${e.name}()\`.`);
+          } else {
+            const fields = ownerInfo.fields.map((x) => x.name);
+            const methods = [...ownerInfo.methods.keys()];
+            const s = suggest(e.name, [...fields, ...methods]);
+            this.error("E033", `\`${ot}\` has no member named \`${e.name}\`.`, e.loc, s ? `Did you mean \`${s}\`?` : fields.length ? `Fields: ${fields.join(", ")}.` : "It has no fields.");
+          }
+          break;
+        }
+        if (ot !== UNKNOWN) {
+          this.error("E033", `\`${typeName(ot)}\` has no member named \`${e.name}\`.`, e.loc, void 0);
+        }
+        break;
+      }
+      case "index": {
+        const ot = this.inferExpr(e.object);
+        const it = this.inferExpr(e.index);
+        this.expectType(it, "i64", e.index.loc, "a list index", e.index);
+        if (tyIsList(ot)) ty = tyListElem(ot);
+        else if (ot === "str" || ot === "cstr") ty = "str";
+        else if (ot === "raw") {
+          if (this.inUnchecked === 0) this.error("E123", "Indexing a raw buffer needs an `unchecked` block.", e.loc, "Wrap this access in `unchecked { ... }` after you check the bounds yourself.");
+          ty = "i64";
+        } else if (ot !== UNKNOWN) this.error("E030", `\`${typeName(ot)}\` cannot be indexed.`, e.loc, "Only lists, text, and raw buffers can use `[...]`.");
+        break;
+      }
+      case "binary": {
+        const a = this.inferExpr(e.left);
+        const b = this.inferExpr(e.right);
+        ty = this.inferBinary(e, a, b);
+        break;
+      }
+      case "unary": {
+        const it = this.inferExpr(e.expr);
+        if (e.op === "move") {
+          if (e.expr.kind === "ident") {
+            const v = this.lookup(e.expr.name);
+            if (!v) {
+              this.error("E036", `Noctis does not know the name \`${e.expr.name}\`.`, e.expr.loc, this.undefinedHint(e.expr.name));
+            } else if (v.moved) {
+              this.error("E050", `\`${e.expr.name}\` was already moved.`, e.loc, "Each value can be moved only once.", "ownership");
+            } else {
+              v.moved = true;
+            }
+          }
+          ty = it;
+        } else if (e.op === "mut") {
+          ty = it;
+        } else if (e.op === "-") {
+          if (it === UNKNOWN || it === "i64" || it === "f64") ty = it;
+          else this.error("E030", `The operator \`-\` needs a number, not \`${typeName(it)}\`.`, e.loc);
+        } else if (e.op === "!") {
+          this.expectType(it, "bool", e.expr.loc, "the operand of `!`", e.expr);
+          ty = "bool";
+        }
+        break;
+      }
+      case "structInit": {
+        if (this.classes.has(e.name)) {
+          const ctor = this.effectiveCtor(e.name);
+          const hint = ctor ? `Call the constructor: \`${e.name}(...)\`.` : `Make a value with \`${e.name}()\` and add a \`new\` constructor.`;
+          this.error("E032", `\`${e.name}\` is a class, not a struct. Classes are made with a constructor.`, e.loc, hint);
+          for (const f of e.fields) this.inferExpr(f.value);
+          ty = e.name;
+          break;
+        }
+        const info = this.structs.get(e.name);
+        if (!info) {
+          const s = suggest(e.name, this.structs.keys());
+          this.error("E022", `There is no struct named \`${e.name}\`.`, e.nameLoc, s ? `Did you mean \`${s}\`?` : "Declare it with `struct`.");
+          for (const f of e.fields) this.inferExpr(f.value);
+          break;
+        }
+        for (const init of e.fields) {
+          const vt = this.inferExpr(init.value);
+          const f = info.fieldMap.get(init.name);
+          if (!f) {
+            const s = suggest(init.name, info.fieldMap.keys());
+            this.error("E031", `The struct \`${e.name}\` has no field \`${init.name}\`.`, init.loc, s ? `Did you mean \`${s}\`?` : `Fields: ${info.fields.map((x) => x.name).join(", ")}.`);
+          } else {
+            this.expectType(vt, f.ty, init.value.loc, `field \`${init.name}\``, init.value);
+          }
+        }
+        ty = e.name;
+        break;
+      }
+      case "array": {
+        const tys = e.items.map((it) => this.inferExpr(it));
+        let elem = UNKNOWN;
+        for (const t of tys) {
+          if (t === UNKNOWN) continue;
+          if (elem === UNKNOWN) elem = t;
+          else if (elem === t) continue;
+          else if (elem === "i64" && t === "f64" || elem === "f64" && t === "i64") elem = "f64";
+          else if (this.compatible(elem, t)) continue;
+          else this.error("E030", `This list mixes \`${elem}\` and \`${typeName(t)}\` values.`, e.loc, "Make every item the same type.");
+        }
+        if (elem === "f64") {
+          e.items.forEach((it, i) => {
+            if (tys[i] === "i64") this.exprTy.set(it, "i64");
+          });
+        }
+        if (this.structs.has(elem)) {
+          this.error("E030", "A list of struct values is not supported in Noctis 0.1.", e.loc, "Use a class, or keep separate lists for the fields.", "type");
+        }
+        ty = `[${elem}]`;
+        break;
+      }
+      case "call":
+        ty = this.inferCall(e);
+        break;
+    }
+    if (ty !== `ns:${this.pathOf(e) ?? ""}`) this.exprTy.set(e, ty);
+    return ty;
+  }
+  inferBinary(e, a, b) {
+    const op = e.op;
+    const num = (t) => t === "i64" || t === "f64";
+    const unk = a === UNKNOWN || b === UNKNOWN;
+    if (op === "+") {
+      if (a === "str" || b === "str") {
+        const ok = (t) => t === "str" || t === "i64" || t === "f64" || t === "bool" || t === UNKNOWN || t === "cstr";
+        if (!ok(a) || !ok(b)) {
+          this.error("E030", `Cannot join \`${typeName(a)}\` and \`${typeName(b)}\` with \`+\`.`, e.loc, "Use `str(value)` on the value first.");
+        }
+        return "str";
+      }
+      if (a === "cstr" || b === "cstr") {
+        this.error("E030", "Cannot use `+` on `cstr`.", e.loc, "Convert with `str(value)` first.");
+        return "str";
+      }
+      if (unk) return a === "f64" || b === "f64" ? "f64" : UNKNOWN;
+      if (num(a) && num(b)) return a === "f64" || b === "f64" ? "f64" : "i64";
+      this.error("E030", `The operator \`+\` does not work on \`${typeName(a)}\` and \`${typeName(b)}\`.`, e.loc, a === "bool" || b === "bool" ? "Use `&&` or `||` for true/false values." : void 0);
+      return UNKNOWN;
+    }
+    if (op === "-" || op === "*" || op === "/") {
+      if (unk) return a === "f64" || b === "f64" ? "f64" : UNKNOWN;
+      if (num(a) && num(b)) return a === "f64" || b === "f64" ? "f64" : "i64";
+      this.error("E030", `The operator \`${op}\` needs numbers, not \`${typeName(a)}\` and \`${typeName(b)}\`.`, e.loc, a === "str" || b === "str" ? "Convert text with `int(...)` or `float(...)`." : void 0);
+      return UNKNOWN;
+    }
+    if (op === "%") {
+      if (unk) return UNKNOWN;
+      if (a === "i64" && b === "i64") return "i64";
+      this.error("E030", "The operator `%` needs two whole numbers.", e.loc, "Use `int(value)` to make a whole number.");
+      return UNKNOWN;
+    }
+    if (op === "<" || op === "<=" || op === ">" || op === ">=") {
+      if (unk) return "bool";
+      if (num(a) && num(b)) return "bool";
+      if (a === "str" && b === "str") {
+        this.error("E030", "Text values cannot use `<` or `>`.", e.loc, "Compare lengths with `.len`, or compare two numbers.");
+      } else {
+        this.error("E030", `The operator \`${op}\` needs numbers, not \`${typeName(a)}\` and \`${typeName(b)}\`.`, e.loc, void 0);
+      }
+      return "bool";
+    }
+    if (op === "==" || op === "!=") {
+      if (unk) return "bool";
+      const same = a === b || num(a) && num(b) || this.classes.has(a) && this.classes.has(b) && (this.isSubclass(a, b) || this.isSubclass(b, a));
+      if (same && a !== "void") return "bool";
+      this.error("E030", `Cannot compare \`${typeName(a)}\` with \`${typeName(b)}\`.`, e.loc, ["cstr", "str"].includes(a) || ["cstr", "str"].includes(b) ? "Convert `cstr` with `str(...)` first." : void 0);
+      return "bool";
+    }
+    if (op === "&&" || op === "||") {
+      if (!unk) {
+        this.expectType(a, "bool", e.left.loc, `the left side of \`${op}\``, e.left);
+        this.expectType(b, "bool", e.right.loc, `the right side of \`${op}\``, e.right);
+      }
+      return "bool";
+    }
+    return UNKNOWN;
+  }
+  checkEffect(needs, fails, loc, callee) {
+    const st = this.cur;
+    if (!st || st.lenient) return;
+    for (const eff of needs) {
+      if (!st.needs.includes(eff)) {
+        this.error("E040", `\`${st.name}\` calls \`${callee}\`, which needs \`${eff}\`, but \`${st.name}\` does not declare \`needs ${eff}\`.`, loc, `Add \`needs ${eff}\` to the header of \`${st.name}\`.`, "effect");
+      }
+    }
+    for (const f of fails) {
+      if (!st.fails.includes(f)) {
+        this.error("E041", `\`${st.name}\` calls \`${callee}\`, which can fail with \`${f}\`, but \`${st.name}\` does not declare \`fails ${f}\`.`, loc, `Add \`fails ${f}\` to the header of \`${st.name}\`.`, "effect");
+      }
+    }
+  }
+  checkArgs(name, params, args, loc, argStart) {
+    if (this.report && args.length !== params.length) {
+      const fix = args.length < params.length ? `Add ${params.length - args.length} missing argument(s).` : `Remove ${args.length - params.length} extra argument(s).`;
+      this.error("E037", `\`${name}\` needs ${params.length} argument(s), but ${args.length} were given.`, loc, fix);
+    }
+    for (let i = argStart; i < Math.min(args.length, params.length); i++) {
+      const t = this.exprTy.get(args[i]) ?? UNKNOWN;
+      this.expectType(t, params[i], args[i].loc, `argument ${i - argStart + 1} of \`${name}\``, args[i]);
+    }
+  }
+  printable(t) {
+    return t === "i64" || t === "f64" || t === "bool" || t === "str" || t === "cstr" || tyIsList(t) || t === UNKNOWN || this.enums.has(t);
+  }
+  inferCall(e) {
+    const callee = e.callee;
+    if (callee.kind === "ident") {
+      const name = callee.name;
+      const local = this.lookup(name);
+      if (local) {
+        for (const a of e.args) this.inferExpr(a);
+        this.error("E035", `\`${name}\` is a value, not a function.`, e.loc, "Noctis 0.1 has no function values.");
+        return UNKNOWN;
+      }
+      if (this.classes.has(name)) {
+        const cls = this.classes.get(name);
+        const ctor = this.effectiveCtor(name);
+        const argTys = e.args.map((a) => this.inferExpr(a));
+        this.callRes.set(e, { kind: "ctor", cls: name });
+        if (!ctor) {
+          if (this.report && e.args.length !== 0) {
+            this.error("E037", `\`${name}\` has no constructor that takes arguments.`, e.loc, `Define \`fn new(...)\` in \`${name}\`, or write \`${name}()\`.`);
+          }
+          return name;
+        }
+        this.checkArgs(name, ctor.params, e.args, e.loc, 0);
+        void argTys;
+        return name;
+      }
+      if (this.structs.has(name)) {
+        for (const a of e.args) this.inferExpr(a);
+        this.error("E032", `\`${name}\` is a struct. Make a value with field names.`, e.loc, `Write \`${name} { field: value }\`.`);
+        return name;
+      }
+      if (this.enums.has(name)) {
+        for (const a of e.args) this.inferExpr(a);
+        this.error("E035", `\`${name}\` is an enum. Use a variant such as \`${name}.${this.enums.get(name).decl.variants[0] ?? "Variant"}\`.`, e.loc);
+        return UNKNOWN;
+      }
+      const fn = this.funcs.get(name);
+      if (fn) {
+        const argTys = e.args.map((a) => this.inferExpr(a));
+        this.callRes.set(e, { kind: "func", name });
+        for (let i = 0; i < Math.min(e.args.length, fn.params.length); i++) {
+          if (fn.params[i] === UNKNOWN && argTys[i] && argTys[i] !== UNKNOWN && !tyIsList(argTys[i])) {
+            fn.params[i] = argTys[i];
+            this.changed = true;
+          } else if (fn.params[i] === UNKNOWN && tyIsList(argTys[i] ?? UNKNOWN)) {
+            const elem = tyListElem(argTys[i]);
+            if (elem !== UNKNOWN) {
+              fn.params[i] = argTys[i];
+              this.changed = true;
+            }
+          }
+        }
+        this.checkArgs(name, fn.params, e.args, e.loc, 0);
+        this.checkEffect(fn.decl.needs, fn.decl.fails, e.loc, name);
+        return fn.returnType;
+      }
+      if (STD[`std.${name}`]) {
+      }
+      const builtin = this.inferBuiltin(name, e, 0);
+      if (builtin !== null) return builtin;
+      for (const a of e.args) this.inferExpr(a);
+      const s = suggest(name, [...this.funcs.keys(), ...BUILTIN_NAMES, ...this.classes.keys()]);
+      this.error("E036", `Noctis does not know the function \`${name}\`.`, callee.loc, s ? `Did you mean \`${s}\`?` : "Declare it with `fn`, or check the spelling.");
+      return UNKNOWN;
+    }
+    if (callee.kind === "member") {
+      const path = this.pathOf(callee);
+      if (path === "std" || path?.startsWith("std.")) {
+        const spec = STD[path];
+        if (!spec) {
+          for (const a of e.args) this.inferExpr(a);
+          const s = suggest(path, Object.keys(STD));
+          this.error("E034", NAMESPACES.has(path) ? `\`${path}\` is a namespace. Call a function inside it.` : `Noctis has no standard function named \`${path}\`.`, e.loc, s ? `Did you mean \`${s}\`?` : void 0);
+          return UNKNOWN;
+        }
+        return this.inferStdCall(path, spec, e);
+      }
+      const ot = this.inferExpr(callee.object);
+      const argTys = e.args.map((a) => this.inferExpr(a));
+      if (ot === "str") {
+        if (callee.name === "len") {
+          if (e.args.length > 0) this.error("E037", "`len()` on text takes no arguments.", e.loc, "Write `.len()`.");
+          this.callRes.set(e, { kind: "strMethod", method: "len" });
+          return "i64";
+        }
+        const s = suggest(callee.name, ["len"]);
+        this.error("E033", `Text has no method named \`${callee.name}\`.`, callee.nameLoc, s ? `Did you mean \`${s}()\`?` : "Text has one method: `len()`.");
+        return UNKNOWN;
+      }
+      if (tyIsList(ot)) {
+        const elem = tyListElem(ot);
+        if (callee.name === "len") {
+          this.callRes.set(e, { kind: "listMethod", method: "len" });
+          return "i64";
+        }
+        if (callee.name === "push") {
+          this.callRes.set(e, { kind: "listMethod", method: "push" });
+          this.checkArgs("push", [elem], e.args, e.loc, 0);
+          return "void";
+        }
+        if (callee.name === "pop") {
+          this.callRes.set(e, { kind: "listMethod", method: "pop" });
+          if (e.args.length > 0) this.error("E037", "`pop()` takes no arguments.", e.loc, "Write `.pop()`.");
+          return elem;
+        }
+        const s = suggest(callee.name, ["len", "push", "pop"]);
+        this.error("E033", `A list has no method named \`${callee.name}\`.`, callee.nameLoc, s ? `Did you mean \`${s}()\`?` : "List methods: `len()`, `push(x)`, `pop()`.");
+        return UNKNOWN;
+      }
+      const ownerInfo = this.classes.get(ot) ?? this.structs.get(ot);
+      if (ownerInfo) {
+        const m = ownerInfo.methods.get(callee.name);
+        if (!m) {
+          const fields = ownerInfo.fields.map((f) => f.name);
+          const s = suggest(callee.name, [...ownerInfo.methods.keys(), ...fields]);
+          this.error("E033", `\`${ot}\` has no method named \`${callee.name}\`.`, callee.nameLoc, s ? `Did you mean \`${s}\`?` : ownerInfo.methods.size ? `Methods: ${[...ownerInfo.methods.keys()].join(", ")}.` : "It has no methods.");
+          return UNKNOWN;
+        }
+        this.callRes.set(e, { kind: "method", owner: ot, method: callee.name, ownerKind: this.classes.has(ot) ? "class" : "struct" });
+        this.checkArgs(`${ot}.${callee.name}`, m.params, e.args, e.loc, 0);
+        this.checkEffect(m.decl.needs, m.decl.fails, e.loc, `${ot}.${callee.name}`);
+        return m.returnType;
+      }
+      if (ot !== UNKNOWN) {
+        const s = callee.name === "length" || callee.name === "size" ? "Use `len(value)`." : ot === "i64" || ot === "f64" || ot === "bool" ? `\`${ot}\` has no methods. Use \`str(value)\` to turn it into text.` : void 0;
+        this.error("E033", `\`${typeName(ot)}\` has no method named \`${callee.name}\`.`, callee.nameLoc, s);
+      }
+      void argTys;
+      return UNKNOWN;
+    }
+    this.inferExpr(callee);
+    for (const a of e.args) this.inferExpr(a);
+    this.error("E035", "This value cannot be called.", e.loc, "Call a function by name.");
+    return UNKNOWN;
+  }
+  inferStdCall(path, spec, e) {
+    const argTys = e.args.map((a) => this.inferExpr(a));
+    this.callRes.set(e, { kind: "builtin", name: path });
+    this.checkEffect(spec.needs, [], e.loc, path);
+    if (path === "std.io.print" || path === "std.io.println") {
+      this.checkPrintArgs(path, argTys, e);
+      return "void";
+    }
+    if (spec.params && spec.params[0] === "numeric") {
+      const want = spec.params.length;
+      if (this.report && e.args.length !== want) this.error("E037", `\`${path}\` needs ${want} argument(s), but ${e.args.length} were given.`, e.loc, "Fix the argument count.");
+      let t = UNKNOWN;
+      for (const a of argTys) {
+        if (a === UNKNOWN) continue;
+        if (a !== "i64" && a !== "f64") {
+          this.error("E030", `\`${path}\` needs numbers, not \`${typeName(a)}\`.`, e.loc);
+          t = UNKNOWN;
+          break;
+        }
+        if (t === UNKNOWN) t = a;
+        else if (t !== a) t = "f64";
+      }
+      return t === UNKNOWN ? "i64" : t;
+    }
+    const params = spec.params ?? [];
+    this.checkArgs(path, params, e.args, e.loc, 0);
+    if (spec.ret === "numeric") return params.length ? argTys[0] === "f64" ? "f64" : "i64" : "i64";
+    return spec.ret;
+  }
+  checkPrintArgs(name, argTys, e) {
+    argTys.forEach((t, i) => {
+      if (!this.printable(t)) {
+        this.error("E070", `\`${name}\` cannot print a value of type \`${typeName(t)}\`.`, e.args[i].loc, "Print its fields instead, for example `print(value.x)`.");
+      }
+    });
+    if (argTys.length === 0 && this.report) {
+      this.error("E037", `\`${name}\` needs at least one value to print.`, e.loc, 'Pass a value, for example `print("hello")`.');
+    }
+  }
+  inferBuiltin(name, e, _argStart) {
+    const argTys = () => e.args.map((a) => this.inferExpr(a));
+    if (name === "alloc") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) this.error("E037", "`alloc` needs one count.", e.loc, "Write `alloc(count)`.");
+      if (e.args[0]) {
+        const t = this.inferExpr(e.args[0]);
+        this.expectType(t, "i64", e.args[0].loc, "the count of `alloc`", e.args[0]);
+      }
+      return "raw";
+    }
+    if (name === "free") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) {
+        this.error("E037", "`free` needs one buffer.", e.loc, "Write `free(buffer)`.");
+        return "void";
+      }
+      const a = e.args[0];
+      if (a.kind !== "ident") {
+        this.error("E124", "`free` needs a local buffer variable.", a.loc, "Keep the buffer in a `let` variable, then write `free(buffer)`.");
+        for (const x of e.args) this.inferExpr(x);
+        return "void";
+      }
+      const v = this.lookup(a.name);
+      if (!v) {
+        this.error("E036", `Noctis does not know the name \`${a.name}\`.`, a.loc, this.undefinedHint(a.name));
+        return "void";
+      }
+      v.used = true;
+      this.exprTy.set(a, v.ty);
+      this.identRes.set(a, { kind: "local", ty: v.ty, name: a.name });
+      if (v.ty !== "raw") this.error("E125", `\`free\` needs a raw buffer, but \`${a.name}\` has type \`${typeName(v.ty)}\`.`, a.loc, "Use `free` only on a buffer from `alloc`.");
+      if (v.freed) this.error("E121", `\`${a.name}\` is already freed.`, a.loc, "Remove the second `free`, or allocate a new buffer.", "ownership");
+      v.freed = true;
+      return "void";
+    }
+    if (name === "raw_alloc") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) this.error("E037", "`raw_alloc` needs one count.", e.loc, "Write `raw_alloc(count)`.");
+      if (e.args[0]) {
+        const t = this.inferExpr(e.args[0]);
+        this.expectType(t, "i64", e.args[0].loc, "the count of `raw_alloc`", e.args[0]);
+      }
+      return "raw";
+    }
+    if (name === "raw_free") {
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length !== 1) {
+        this.error("E037", "`raw_free` needs one buffer.", e.loc, "Write `raw_free(buffer)`.");
+        return "void";
+      }
+      const a = e.args[0];
+      if (a.kind !== "ident") {
+        this.error("E124", "`raw_free` needs a local buffer variable.", a.loc, "Keep the buffer in a `let` variable.");
+        for (const x of e.args) this.inferExpr(x);
+        return "void";
+      }
+      const v = this.lookup(a.name);
+      if (!v) {
+        this.error("E036", `Noctis does not know the name \`${a.name}\`.`, a.loc, this.undefinedHint(a.name));
+        return "void";
+      }
+      v.used = true;
+      this.exprTy.set(a, v.ty);
+      this.identRes.set(a, { kind: "local", ty: v.ty, name: a.name });
+      if (v.ty !== "raw") this.error("E125", `\`raw_free\` needs a raw buffer, but \`${a.name}\` has type \`${typeName(v.ty)}\`.`, a.loc);
+      if (v.freed) this.error("E121", `\`${a.name}\` is already freed.`, a.loc, "Remove the second free.", "ownership");
+      v.freed = true;
+      return "void";
+    }
+    if (name === "print" || name === "println") {
+      const tys = argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      this.checkEffect(["Console"], [], e.loc, name);
+      this.checkPrintArgs(name, tys, e);
+      return "void";
+    }
+    if (name === "len") {
+      const tys = argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      this.checkArgs(name, [UNKNOWN], e.args, e.loc, 0);
+      const t = tys[0] ?? UNKNOWN;
+      if (t !== UNKNOWN && t !== "str" && t !== "cstr" && !tyIsList(t)) {
+        this.error("E030", `\`len\` needs text or a list, not \`${typeName(t)}\`.`, e.args[0]?.loc ?? e.loc, "Use `len` on a string or a list.");
+      }
+      return "i64";
+    }
+    if (name === "str") {
+      const tys = argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      this.checkArgs(name, [UNKNOWN], e.args, e.loc, 0);
+      const t = tys[0] ?? UNKNOWN;
+      if (t !== UNKNOWN && !["i64", "f64", "bool", "str", "cstr"].includes(t)) {
+        this.error("E030", `\`str\` cannot convert \`${typeName(t)}\`.`, e.args[0]?.loc ?? e.loc, "Pass a number, true/false value, or text.");
+      }
+      return "str";
+    }
+    if (name === "int") {
+      const tys = argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      this.checkArgs(name, [UNKNOWN], e.args, e.loc, 0);
+      const t = tys[0] ?? UNKNOWN;
+      if (t !== UNKNOWN && !["i64", "f64", "bool", "str", "cstr"].includes(t)) {
+        this.error("E030", `\`int\` cannot convert \`${typeName(t)}\`.`, e.args[0]?.loc ?? e.loc, "Pass a number, true/false value, or text.");
+      }
+      return "i64";
+    }
+    if (name === "float") {
+      const tys = argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      this.checkArgs(name, [UNKNOWN], e.args, e.loc, 0);
+      const t = tys[0] ?? UNKNOWN;
+      if (t !== UNKNOWN && !["i64", "f64", "bool", "str", "cstr"].includes(t)) {
+        this.error("E030", `\`float\` cannot convert \`${typeName(t)}\`.`, e.args[0]?.loc ?? e.loc, "Pass a number, true/false value, or text.");
+      }
+      return "f64";
+    }
+    if (name === "assert") {
+      const tys = argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      if (e.args.length < 1 || e.args.length > 2) {
+        this.error("E037", e.args.length < 1 ? "`assert` needs a condition." : "`assert` takes one condition and at most one message.", e.loc, 'Write `assert(x > 0)` or `assert(x > 0, "message")`.');
+      }
+      if (e.args[0]) this.expectType(tys[0] ?? UNKNOWN, "bool", e.args[0].loc, "the condition of `assert`", e.args[0]);
+      if (e.args[1]) this.expectType(tys[1] ?? UNKNOWN, "str", e.args[1].loc, "the message of `assert`", e.args[1]);
+      return "void";
+    }
+    if (name === "input") {
+      argTys();
+      this.callRes.set(e, { kind: "builtin", name });
+      this.checkEffect(["Console"], [], e.loc, name);
+      if (e.args.length > 0) this.error("E037", "`input()` takes no arguments.", e.loc, "Write `input()`.");
+      return "str";
+    }
+    return null;
+  }
+};
+function analyze(program, opts = {}) {
+  return new Sema(program, opts);
+}
+
+// compiler/src/runtime_c.ts
+var RUNTIME_C = String.raw`
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <errno.h>
+#include <ctype.h>
+#include <regex.h>
+
+static void n_fail(const char *msg) {
+  fprintf(stderr, "noctis: fail: %s\n", msg);
+  exit(1);
+}
+static void n_assert_fail_raw(const char *file, int line) {
+  fprintf(stderr, "noctis: assertion failed at %s:%d\n", file, line);
+  exit(1);
+}
+static void n_bounds_fail(const char *what) {
+  fprintf(stderr, "noctis: %s out of range\n", what);
+  exit(1);
+}
+
+/* ---- exact mark-sweep collector ---- */
+typedef struct NObj {
+  struct NObj *next, *prev;
+  size_t size;
+  uint8_t mark;
+  uint8_t scan;
+  uint32_t nptrs;
+  const uint32_t *offs;
+} NObj;
+enum { N_SCAN_NONE = 0, N_SCAN_ALL = 1, N_SCAN_DESC = 2 };
+typedef struct NRoot { struct NRoot *prev; void **slot; } NRoot;
+static NObj *n_objs = NULL;
+static NRoot *n_roots = NULL;
+static size_t n_heap_bytes = 0, n_threshold = 4u * 1024u * 1024u;
+static size_t n_allocs = 0, n_gcs = 0, n_live = 0, n_arena_allocs = 0;
+static int n_gc_stress = 0, n_gc_stats = 0, n_time_report = 0;
+static struct timespec n_bench_start;
+
+static void n_root_pop(NRoot *r) { n_roots = r->prev; }
+#define N_ROOT(name, lvalue) NRoot name __attribute__((cleanup(n_root_pop))) = { n_roots, (void **)&(lvalue) }; n_roots = &name;
+#define N_ARENA(name) NArena name __attribute__((cleanup(n_arena_cleanup))) = { NULL };
+
+static void *n_gc_alloc_desc(size_t size, uint8_t scan, const uint32_t *offs, uint32_t nptrs) {
+  NObj *o = (NObj *)malloc(sizeof(NObj) + size);
+  if (!o) { fputs("noctis: out of memory\n", stderr); exit(1); }
+  o->size = size; o->mark = 0; o->scan = scan; o->offs = offs; o->nptrs = nptrs;
+  o->prev = NULL; o->next = n_objs;
+  if (n_objs) n_objs->prev = o;
+  n_objs = o;
+  n_heap_bytes += size + sizeof(NObj); n_allocs++;
+  memset((void *)(o + 1), 0, size);
+  return (void *)(o + 1);
+}
+static void *n_gc_alloc(size_t size) { return n_gc_alloc_desc(size, N_SCAN_NONE, NULL, 0); }
+static void *n_gc_alloc_ptr_array(size_t size) { return n_gc_alloc_desc(size, N_SCAN_ALL, NULL, 0); }
+static void n_gc_free(void *p) {
+  if (!p) return;
+  NObj *o = ((NObj *)p) - 1;
+  if (o->prev) o->prev->next = o->next; else n_objs = o->next;
+  if (o->next) o->next->prev = o->prev;
+  if (n_heap_bytes >= o->size + sizeof(NObj)) n_heap_bytes -= o->size + sizeof(NObj);
+  free(o);
+}
+static void n_mark_ptr(void *p) {
+  if (!p) return;
+  NObj *o = ((NObj *)p) - 1;
+  if (o->mark) return;
+  o->mark = 1;
+  if (o->scan == N_SCAN_ALL) {
+    void **ptrs = (void **)p;
+    size_t n = o->size / sizeof(void *);
+    for (size_t i = 0; i < n; i++) n_mark_ptr(ptrs[i]);
+  } else if (o->scan == N_SCAN_DESC) {
+    char *base = (char *)p;
+    for (uint32_t i = 0; i < o->nptrs; i++) n_mark_ptr(*(void **)(base + o->offs[i]));
+  }
+}
+static void n_gc(void) {
+  for (NRoot *r = n_roots; r; r = r->prev) {
+    void *p = *r->slot;
+    if (p) n_mark_ptr(p);
+  }
+  NObj *o = n_objs;
+  n_live = 0; n_heap_bytes = 0;
+  while (o) {
+    NObj *next = o->next;
+    if (o->mark) {
+      o->mark = 0; n_live++; n_heap_bytes += o->size + sizeof(NObj);
+    } else {
+      if (o->prev) o->prev->next = o->next; else n_objs = o->next;
+      if (o->next) o->next->prev = o->prev;
+      free(o);
+    }
+    o = next;
+  }
+  n_gcs++;
+  n_threshold = n_heap_bytes * 2 + 4u * 1024u * 1024u;
+}
+static inline __attribute__((always_inline)) void n_gc_maybe(void) {
+  if (__builtin_expect(n_gc_stress || (n_objs != NULL && n_heap_bytes > n_threshold), 0)) n_gc();
+}
+
+/* ---- per-scope arenas (bump allocation, reset at scope or loop iteration) ---- */
+typedef struct NArenaChunk { struct NArenaChunk *next; size_t used, cap; } NArenaChunk;
+typedef struct NArena { NArenaChunk *head; } NArena;
+static void n_arena_init(NArena *a) { a->head = NULL; }
+static void n_arena_reset(NArena *a) {
+  for (NArenaChunk *c = a->head; c; c = c->next) c->used = 0;
+}
+static void n_arena_free(NArena *a) {
+  NArenaChunk *c = a->head;
+  while (c) { NArenaChunk *next = c->next; free(c); c = next; }
+  a->head = NULL;
+}
+static void n_arena_cleanup(NArena *a) { n_arena_free(a); }
+static void *n_arena_alloc(NArena *a, size_t size) {
+  size = (size + 15u) & ~(size_t)15u;
+  if (size == 0) size = 16u;
+  NArenaChunk *c = a->head;
+  while (c && c->used + size > c->cap) c = c->next;
+  if (!c) {
+    size_t cap = size > 65536u ? size : 65536u;
+    c = (NArenaChunk *)malloc(sizeof(NArenaChunk) + cap);
+    if (!c) { fputs("noctis: out of memory\n", stderr); exit(1); }
+    c->next = a->head; c->used = 0; c->cap = cap;
+    a->head = c;
+  }
+  void *p = (void *)((char *)(c + 1) + c->used);
+  c->used += size;
+  n_arena_allocs++;
+  return p;
+}
+
+/* ---- manual raw buffers: malloc/free, arena frame, fixed-size pool, custom ---- */
+typedef struct NRaw { int64_t len; int64_t *data; int32_t mode; } NRaw;
+enum { N_RAW_SYS = 0, N_RAW_ARENA = 1, N_RAW_POOL = 2, N_RAW_CUSTOM_C = 3 };
+extern void *noctis_alloc(size_t size) __attribute__((weak));
+extern void noctis_free(void *p) __attribute__((weak));
+static int n_raw_mode = 0; /* 0 default (system), 1 frame arena, 2 fixed pool, 3 custom C */
+static int64_t n_raw_limit = 0, n_frame_used = 0;
+static NArena *n_frame_arena = NULL;
+static void *n_pool_free = NULL;
+typedef struct NFrameGuard { NArena *prev; NArena arena; int64_t prev_used; } NFrameGuard;
+static void n_frame_guard_cleanup(NFrameGuard *g) {
+  n_frame_arena = g->prev;
+  n_frame_used = g->prev_used;
+  n_arena_free(&g->arena);
+}
+#define N_FRAME(name) NFrameGuard name __attribute__((cleanup(n_frame_guard_cleanup))) = { n_frame_arena, { NULL }, n_frame_used }; n_frame_arena = &name.arena;
+static void n_set_raw_mode(int mode, int64_t limit) { n_raw_mode = mode; n_raw_limit = limit; }
+static NRaw *n_raw_sys_new(int64_t n) {
+  if (n < 0) n = 0;
+  NRaw *r = (NRaw *)malloc(sizeof(NRaw));
+  if (!r) { fputs("noctis: out of memory\n", stderr); exit(1); }
+  r->len = n; r->mode = N_RAW_SYS;
+  r->data = n ? (int64_t *)calloc((size_t)n, sizeof(int64_t)) : NULL;
+  if (n && !r->data) { fputs("noctis: out of memory\n", stderr); exit(1); }
+  return r;
+}
+static NRaw *n_raw_new(int64_t n) {
+  if (n < 0) n = 0;
+  size_t bytes = (size_t)n * sizeof(int64_t);
+  if (n_frame_arena) {
+    if (n_raw_limit > 0 && n_frame_used + (int64_t)bytes + (int64_t)sizeof(NRaw) > n_raw_limit) {
+      n_fail("frame memory limit exceeded");
+    }
+    n_frame_used += (int64_t)bytes + (int64_t)sizeof(NRaw);
+    NRaw *r = (NRaw *)n_arena_alloc(n_frame_arena, sizeof(NRaw));
+    memset(r, 0, sizeof(NRaw));
+    r->len = n; r->mode = N_RAW_ARENA;
+    r->data = n ? (int64_t *)n_arena_alloc(n_frame_arena, bytes) : NULL;
+    if (n) memset(r->data, 0, bytes);
+    return r;
+  }
+  if (n_raw_mode == 2) {
+    size_t hdr = (sizeof(NRaw) + 15u) & ~(size_t)15u;
+    size_t payload = 1024u - hdr;
+    if (bytes > payload) n_fail("pool allocator block is 1024 bytes: at most 124 whole slots per buffer");
+    void *mem;
+    if (n_pool_free) { mem = n_pool_free; n_pool_free = *(void **)mem; }
+    else { mem = malloc(1024u); if (!mem) { fputs("noctis: out of memory\n", stderr); exit(1); } }
+    NRaw *r = (NRaw *)mem;
+    r->len = n; r->mode = N_RAW_POOL;
+    r->data = (int64_t *)((char *)mem + hdr);
+    if (n) memset(r->data, 0, bytes);
+    return r;
+  }
+  if (n_raw_mode == 3) {
+    if (!noctis_alloc || !noctis_free) n_fail("settings gc allocator c needs linked noctis_alloc and noctis_free");
+    NRaw *r = (NRaw *)malloc(sizeof(NRaw));
+    if (!r) { fputs("noctis: out of memory\n", stderr); exit(1); }
+    r->len = n; r->mode = N_RAW_CUSTOM_C;
+    r->data = n ? (int64_t *)noctis_alloc(bytes) : NULL;
+    if (n && !r->data) { free(r); n_fail("custom allocator returned null"); }
+    if (n) memset(r->data, 0, bytes);
+    return r;
+  }
+  return n_raw_sys_new(n);
+}
+static void n_raw_release(NRaw **p) {
+  if (!p || !*p) return;
+  NRaw *r = *p;
+  if (r->mode == N_RAW_ARENA) { *p = NULL; return; }
+  if (r->mode == N_RAW_POOL) { *(void **)r = n_pool_free; n_pool_free = (void *)r; *p = NULL; return; }
+  if (r->mode == N_RAW_CUSTOM_C) { if (noctis_free && r->data) noctis_free(r->data); free(r); *p = NULL; return; }
+  free(r->data); free(r); *p = NULL;
+}
+static void n_raw_sys_release(NRaw **p) {
+  if (!p || !*p) return;
+  NRaw *r = *p;
+  free(r->data); free(r); *p = NULL;
+}
+static void n_raw_defer_cleanup(NRaw ***slot) {
+  if (slot && *slot) { n_raw_release(*slot); *slot = NULL; }
+}
+
+/* ---- strings ---- */
+typedef struct { int64_t len; char data[]; } NStr;
+static NStr *n_str_new(const char *s, int64_t len) {
+  NStr *o = (NStr *)n_gc_alloc(sizeof(NStr) + (size_t)len + 1);
+  o->len = len;
+  if (len > 0) memcpy(o->data, s, (size_t)len);
+  o->data[len] = 0;
+  return o;
+}
+static NStr *n_str_lit(const char *s) { return n_str_new(s, (int64_t)strlen(s)); }
+static NStr *n_str_from_cstr(const char *s) { return n_str_new(s ? s : "", (int64_t)strlen(s ? s : "")); }
+static const char *n_cstr(NStr *s) { return s ? s->data : ""; }
+static NStr *n_str_concat(NStr *a, NStr *b) {
+  if (!a) a = n_str_lit("");
+  if (!b) b = n_str_lit("");
+  NStr *o = (NStr *)n_gc_alloc(sizeof(NStr) + (size_t)a->len + (size_t)b->len + 1);
+  o->len = a->len + b->len;
+  memcpy(o->data, a->data, (size_t)a->len);
+  memcpy(o->data + a->len, b->data, (size_t)b->len);
+  o->data[o->len] = 0;
+  return o;
+}
+static bool n_str_eq(NStr *a, NStr *b) {
+  if (!a || !b) return a == b;
+  return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0;
+}
+static NStr *n_str_at(NStr *s, int64_t i) {
+  if (i < 0 || i >= s->len) n_bounds_fail("string index");
+  return n_str_new(s->data + i, 1);
+}
+static NStr *n_str_at_unchecked(NStr *s, int64_t i) {
+  return n_str_new(s->data + i, 1);
+}
+static NStr *n_from_i64(int64_t v) {
+  char buf[32]; int n = snprintf(buf, sizeof buf, "%lld", (long long)v);
+  return n_str_new(buf, (int64_t)n);
+}
+static NStr *n_from_f64(double v) {
+  char buf[64]; int n = snprintf(buf, sizeof buf, "%.15g", v);
+  return n_str_new(buf, (int64_t)n);
+}
+static NStr *n_from_bool(bool v) { return n_str_lit(v ? "true" : "false"); }
+static int64_t n_parse_i64(NStr *s) { return strtoll(s ? s->data : "", NULL, 10); }
+static double n_parse_f64(NStr *s) { return strtod(s ? s->data : "", NULL); }
+static void n_fail_str(NStr *s) { n_fail(s ? s->data : "(no message)"); }
+static void n_assert_fail(const char *file, int line, NStr *msg) {
+  if (msg) fprintf(stderr, "noctis: assertion failed at %s:%d: %s\n", file, line, msg->data);
+  else fprintf(stderr, "noctis: assertion failed at %s:%d\n", file, line);
+  exit(1);
+}
+
+/* ---- printing ---- */
+static void n_print_i64(int64_t v) { printf("%lld", (long long)v); }
+static void n_print_f64(double v) { printf("%.15g", v); }
+static void n_print_bool(bool v) { fputs(v ? "true" : "false", stdout); }
+static void n_print_str(NStr *s) { if (s) fwrite(s->data, 1, (size_t)s->len, stdout); }
+static void n_print_cstr(const char *s) { fputs(s ? s : "", stdout); }
+static void n_print_space(void) { putchar(' '); }
+static void n_print_nl(void) { putchar('\n'); }
+
+/* ---- lists ---- */
+typedef struct NList { int64_t len; int64_t cap; int64_t kind; void *data; void *arena; } NList;
+enum { N_LIST_I64 = 0, N_LIST_F64 = 1, N_LIST_BOOL = 2, N_LIST_STR = 3, N_LIST_PTR = 4 };
+static const uint32_t n_list_desc[] = { offsetof(NList, data) };
+static NList *n_list_new(int64_t kind) {
+  NList *l = (NList *)n_gc_alloc_desc(sizeof(NList), N_SCAN_DESC, n_list_desc, 1);
+  l->kind = kind;
+  return l;
+}
+static NList *n_list_new_arena(NArena *a, int64_t kind) {
+  NList *l = (NList *)n_arena_alloc(a, sizeof(NList));
+  memset(l, 0, sizeof(NList));
+  l->kind = kind;
+  l->arena = a;
+  return l;
+}
+static void n_list_grow(NList *l, int64_t need) {
+  if (need <= l->cap) return;
+  int64_t cap = l->cap ? l->cap * 2 : 4;
+  while (cap < need) cap *= 2;
+  size_t esize = (l->kind == N_LIST_BOOL) ? 1u : 8u;
+  void *nd;
+  if (l->arena) {
+    nd = n_arena_alloc((NArena *)l->arena, (size_t)cap * esize);
+  } else if (l->kind == N_LIST_STR || l->kind == N_LIST_PTR) {
+    nd = n_gc_alloc_ptr_array((size_t)cap * 8u);
+  } else {
+    nd = n_gc_alloc((size_t)cap * esize);
+  }
+  if (l->len > 0 && l->data) memcpy(nd, l->data, (size_t)l->len * esize);
+  if (!l->arena && l->data) n_gc_free(l->data);
+  l->data = nd; l->cap = cap;
+}
+static void n_list_free(NList *l) {
+  if (!l || l->arena) return;
+  if (l->data) n_gc_free(l->data);
+  n_gc_free(l);
+}
+static void n_list_cleanup(NList **p) { if (*p) n_list_free(*p); }
+typedef struct NOwned { NRoot root; NList *list; } NOwned;
+static void n_owned_cleanup(NOwned *o) { n_root_pop(&o->root); if (o->list) n_list_free(o->list); }
+#define N_OWNED(name, lvalue) NList *name##_held = (lvalue); NOwned name __attribute__((cleanup(n_owned_cleanup))) = { { n_roots, (void **)&name##_held }, name##_held }; n_roots = &name.root;
+static void n_push_bits(NList *l, int64_t bits) {
+  n_list_grow(l, l->len + 1);
+  ((int64_t *)l->data)[l->len++] = bits;
+}
+static void n_list_push_i(NList *l, int64_t v) { n_push_bits(l, v); }
+static void n_list_push_f(NList *l, double v) {
+  union { double d; int64_t i; } u;
+  u.d = v; n_push_bits(l, u.i);
+}
+static void n_list_push_b(NList *l, bool v) {
+  n_list_grow(l, l->len + 1);
+  ((uint8_t *)l->data)[l->len++] = v ? 1 : 0;
+}
+static void n_list_push_p(NList *l, void *v) { n_push_bits(l, (int64_t)(intptr_t)v); }
+static inline int64_t n_list_check(NList *l, int64_t i) {
+  if (!l) n_fail("list is null");
+  if (i < 0 || i >= l->len) n_bounds_fail("list index");
+  return i;
+}
+static inline int64_t n_list_get_i(NList *l, int64_t i) { return ((int64_t *)l->data)[n_list_check(l, i)]; }
+static inline double n_list_get_f(NList *l, int64_t i) {
+  union { int64_t i; double d; } u;
+  u.i = ((int64_t *)l->data)[n_list_check(l, i)]; return u.d;
+}
+static inline bool n_list_get_b(NList *l, int64_t i) { return ((uint8_t *)l->data)[n_list_check(l, i)] != 0; }
+static inline void *n_list_get_p(NList *l, int64_t i) { return (void *)(intptr_t)((int64_t *)l->data)[n_list_check(l, i)]; }
+static inline int64_t n_list_get_i_unchecked(NList *l, int64_t i) { return ((int64_t *)l->data)[i]; }
+static inline double n_list_get_f_unchecked(NList *l, int64_t i) {
+  union { int64_t i; double d; } u;
+  u.i = ((int64_t *)l->data)[i]; return u.d;
+}
+static inline bool n_list_get_b_unchecked(NList *l, int64_t i) { return ((uint8_t *)l->data)[i] != 0; }
+static inline void *n_list_get_p_unchecked(NList *l, int64_t i) { return (void *)(intptr_t)((int64_t *)l->data)[i]; }
+static inline void n_list_set_i(NList *l, int64_t i, int64_t v) { ((int64_t *)l->data)[n_list_check(l, i)] = v; }
+static inline void n_list_set_f(NList *l, int64_t i, double v) {
+  union { double d; int64_t i; } u;
+  u.d = v; ((int64_t *)l->data)[n_list_check(l, i)] = u.i;
+}
+static inline void n_list_set_b(NList *l, int64_t i, bool v) { ((uint8_t *)l->data)[n_list_check(l, i)] = v ? 1 : 0; }
+static inline void n_list_set_p(NList *l, int64_t i, void *v) { ((int64_t *)l->data)[n_list_check(l, i)] = (int64_t)(intptr_t)v; }
+static inline void n_list_set_i_unchecked(NList *l, int64_t i, int64_t v) { ((int64_t *)l->data)[i] = v; }
+static inline void n_list_set_f_unchecked(NList *l, int64_t i, double v) {
+  union { double d; int64_t i; } u;
+  u.d = v; ((int64_t *)l->data)[i] = u.i;
+}
+static inline void n_list_set_b_unchecked(NList *l, int64_t i, bool v) { ((uint8_t *)l->data)[i] = v ? 1 : 0; }
+static inline void n_list_set_p_unchecked(NList *l, int64_t i, void *v) { ((int64_t *)l->data)[i] = (int64_t)(intptr_t)v; }
+static int64_t n_list_pop_bits(NList *l) {
+  if (!l || l->len <= 0) n_fail("pop from an empty list");
+  return ((int64_t *)l->data)[--l->len];
+}
+static int64_t n_list_pop_i(NList *l) { return n_list_pop_bits(l); }
+static double n_list_pop_f(NList *l) {
+  union { int64_t i; double d; } u;
+  u.i = n_list_pop_bits(l); return u.d;
+}
+static bool n_list_pop_b(NList *l) {
+  if (!l || l->len <= 0) n_fail("pop from an empty list");
+  return ((uint8_t *)l->data)[--l->len] != 0;
+}
+static void *n_list_pop_p(NList *l) { return (void *)(intptr_t)n_list_pop_bits(l); }
+static void n_print_list(NList *l) {
+  if (!l) { fputs("[]", stdout); return; }
+  putchar('[');
+  for (int64_t i = 0; i < l->len; i++) {
+    if (i) fputs(", ", stdout);
+    switch (l->kind) {
+      case N_LIST_I64: n_print_i64(((int64_t *)l->data)[i]); break;
+      case N_LIST_F64: { union { int64_t i; double d; } u; u.i = ((int64_t *)l->data)[i]; n_print_f64(u.d); break; }
+      case N_LIST_BOOL: n_print_bool(((uint8_t *)l->data)[i] != 0); break;
+      case N_LIST_STR: n_print_str((NStr *)(intptr_t)((int64_t *)l->data)[i]); break;
+      default: fputs("<value>", stdout); break;
+    }
+  }
+  putchar(']');
+}
+
+/* ---- math helpers ---- */
+static int64_t n_iabs(int64_t v) { return v < 0 ? -v : v; }
+static int64_t n_imin(int64_t a, int64_t b) { return a < b ? a : b; }
+static int64_t n_imax(int64_t a, int64_t b) { return a > b ? a : b; }
+
+/* ---- file system, environment, time, random ---- */
+static NStr *n_fs_read(NStr *path) {
+  FILE *f = fopen(path->data, "rb");
+  if (!f) { fprintf(stderr, "noctis: cannot open file for reading: %s\n", path->data); exit(1); }
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  NStr *s = (NStr *)n_gc_alloc(sizeof(NStr) + (size_t)n + 1);
+  s->len = (int64_t)n;
+  if (n > 0 && fread(s->data, 1, (size_t)n, f) != (size_t)n) { fclose(f); n_fail("failed to read file"); }
+  fclose(f);
+  s->data[n] = 0;
+  return s;
+}
+static bool n_fs_write(NStr *path, NStr *text) {
+  FILE *f = fopen(path->data, "wb");
+  if (!f) return false;
+  bool ok = fwrite(text->data, 1, (size_t)text->len, f) == (size_t)text->len;
+  fclose(f);
+  return ok;
+}
+static bool n_fs_exists(NStr *path) {
+  struct stat st;
+  return stat(path->data, &st) == 0;
+}
+static int n_argc = 0;
+static char **n_argv = NULL;
+static NList *n_args(void) {
+  NList *l = n_list_new(N_LIST_STR);
+  for (int i = 1; i < n_argc; i++) n_list_push_p(l, n_str_from_cstr(n_argv[i]));
+  return l;
+}
+static NStr *n_env_get(NStr *name) {
+  const char *v = getenv(name->data);
+  return v ? n_str_from_cstr(v) : n_str_lit("");
+}
+static int64_t n_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static void n_sleep_ms(int64_t ms) {
+  struct timespec ts;
+  if (ms < 0) ms = 0;
+  ts.tv_sec = ms / 1000;
+  ts.tv_nsec = (ms % 1000) * 1000000L;
+  nanosleep(&ts, NULL);
+}
+static uint64_t n_rng_state = 0x9E3779B97F4A7C15ULL;
+static int64_t n_random_next(void) {
+  uint64_t x = n_rng_state;
+  x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+  n_rng_state = x;
+  return (int64_t)((x * 2685821657736338717ULL) >> 1);
+}
+static NStr *n_read_line(void) {
+  size_t cap = 128, len = 0;
+  char *buf = (char *)malloc(cap);
+  if (!buf) n_fail("out of memory");
+  int ch;
+  while ((ch = getchar()) != EOF && ch != '\n') {
+    if (len + 1 >= cap) { cap *= 2; buf = (char *)realloc(buf, cap); if (!buf) n_fail("out of memory"); }
+    buf[len++] = (char)ch;
+  }
+  NStr *s = n_str_new(buf, (int64_t)len);
+  free(buf);
+  return s;
+}
+static void n_gc_report(void) {
+  size_t live = 0, bytes = 0;
+  for (NObj *o = n_objs; o; o = o->next) { live++; bytes += o->size + sizeof(NObj); }
+  fprintf(stderr, "[noctis gc] allocations=%zu collections=%zu live_objects=%zu live_bytes=%zu arena_allocations=%zu\n", n_allocs, n_gcs, live, bytes, n_arena_allocs);
+}
+static void n_init(int argc, char **argv) {
+  n_argc = argc; n_argv = argv;
+  if (getenv("NOCTIS_GC_STRESS")) n_gc_stress = 1;
+  if (getenv("NOCTIS_GC_STATS")) n_gc_stats = 1;
+  n_time_report = getenv("NOCTIS_TIME_REPORT") != NULL;
+  clock_gettime(CLOCK_MONOTONIC, &n_bench_start);
+}
+static void n_shutdown(void) {
+  if (n_gc_stats) n_gc_report();
+  if (n_time_report) {
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long long ns = (long long)(end.tv_sec - n_bench_start.tv_sec) * 1000000000LL + (long long)(end.tv_nsec - n_bench_start.tv_nsec);
+    fprintf(stderr, "[noctis time] %lld\n", ns);
+  }
+}
+
+/* ---- JSON (small, exact reader and writer) ---- */
+typedef struct { char *data; size_t len, cap; } NStrBuf;
+static void n_sb_init(NStrBuf *b) { b->cap = 64; b->len = 0; b->data = (char *)malloc(b->cap); if (!b->data) { fputs("noctis: out of memory\n", stderr); exit(1); } b->data[0] = 0; }
+static void n_sb_putn(NStrBuf *b, const char *s, size_t n) {
+  if (b->len + n + 1 > b->cap) { while (b->len + n + 1 > b->cap) b->cap *= 2; char *nd = (char *)realloc(b->data, b->cap); if (!nd) { fputs("noctis: out of memory\n", stderr); exit(1); } b->data = nd; }
+  memcpy(b->data + b->len, s, n); b->len += n; b->data[b->len] = 0;
+}
+static void n_sb_puts(NStrBuf *b, const char *s) { n_sb_putn(b, s, strlen(s)); }
+static void n_sb_putc(NStrBuf *b, char c) { n_sb_putn(b, &c, 1); }
+static NStr *n_sb_finish(NStrBuf *b) { NStr *r = n_str_new(b->data, (int64_t)b->len); free(b->data); return r; }
+static void n_sb_escape(NStrBuf *b, NStr *s) {
+  n_sb_putc(b, '"');
+  const unsigned char *p = (const unsigned char *)(s ? s->data : "");
+  int64_t n = s ? s->len : 0;
+  for (int64_t i = 0; i < n; i++) {
+    unsigned char c = p[i];
+    if (c == '"') n_sb_puts(b, "\\\"");
+    else if (c == '\\') n_sb_puts(b, "\\\\");
+    else if (c == '\n') n_sb_puts(b, "\\n");
+    else if (c == '\r') n_sb_puts(b, "\\r");
+    else if (c == '\t') n_sb_puts(b, "\\t");
+    else if (c < 0x20) { char tmp[8]; snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c); n_sb_puts(b, tmp); }
+    else n_sb_putc(b, (char)c);
+  }
+  n_sb_putc(b, '"');
+}
+static NStr *n_json_encode_str(NStr *s) { NStrBuf b; n_sb_init(&b); n_sb_escape(&b, s); return n_sb_finish(&b); }
+static NStr *n_json_encode_i64(int64_t v) { char tmp[64]; snprintf(tmp, sizeof(tmp), "%lld", (long long)v); return n_str_from_cstr(tmp); }
+static NStr *n_json_encode_f64(double v) { char tmp[64]; if (isnan(v) || isinf(v)) return n_str_from_cstr("null"); snprintf(tmp, sizeof(tmp), "%.15g", v); return n_str_from_cstr(tmp); }
+static NStr *n_json_encode_bool(bool v) { return n_str_from_cstr(v ? "true" : "false"); }
+static NStr *n_json_object(NList *keys, NList *vals) {
+  NStrBuf b; n_sb_init(&b); n_sb_putc(&b, '{');
+  int64_t n = keys ? keys->len : 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (i) n_sb_putc(&b, ',');
+    NStr *k = (NStr *)(intptr_t)((int64_t *)keys->data)[i];
+    NStr *v = (vals && i < vals->len) ? (NStr *)(intptr_t)((int64_t *)vals->data)[i] : NULL;
+    n_sb_escape(&b, k); n_sb_putc(&b, ':');
+    if (v) n_sb_putn(&b, v->data, (size_t)v->len); else n_sb_puts(&b, "null");
+  }
+  n_sb_putc(&b, '}');
+  return n_sb_finish(&b);
+}
+static NStr *n_json_array(NList *items) {
+  NStrBuf b; n_sb_init(&b); n_sb_putc(&b, '[');
+  int64_t n = items ? items->len : 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (i) n_sb_putc(&b, ',');
+    NStr *v = (NStr *)(intptr_t)((int64_t *)items->data)[i];
+    if (v) n_sb_putn(&b, v->data, (size_t)v->len); else n_sb_puts(&b, "null");
+  }
+  n_sb_putc(&b, ']');
+  return n_sb_finish(&b);
+}
+static const char *n_json_ws(const char *p) { while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++; return p; }
+static const char *n_json_skip_value(const char *p) {
+  p = n_json_ws(p);
+  if (*p == '"') {
+    p++;
+    while (*p) { if (*p == '\\' && p[1]) { p += 2; continue; } if (*p == '"') return p + 1; p++; }
+    return p;
+  }
+  if (*p == '{' || *p == '[') {
+    char open = *p, close = open == '{' ? '}' : ']';
+    p = n_json_ws(p + 1);
+    if (*p == close) return p + 1;
+    for (;;) {
+      if (open == '{') {
+        p = n_json_ws(p);
+        if (*p != '"') return p;
+        p = n_json_skip_value(p);
+        p = n_json_ws(p);
+        if (*p != ':') return p;
+        p++;
+      }
+      p = n_json_skip_value(p);
+      p = n_json_ws(p);
+      if (*p == ',') { p++; continue; }
+      if (*p == close) return p + 1;
+      return p;
+    }
+  }
+  while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
+  return p;
+}
+static void n_json_utf8(NStrBuf *b, unsigned cp) {
+  if (cp < 0x80) n_sb_putc(b, (char)cp);
+  else if (cp < 0x800) { n_sb_putc(b, (char)(0xC0 | (cp >> 6))); n_sb_putc(b, (char)(0x80 | (cp & 0x3F))); }
+  else { n_sb_putc(b, (char)(0xE0 | (cp >> 12))); n_sb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F))); n_sb_putc(b, (char)(0x80 | (cp & 0x3F))); }
+}
+static NStr *n_json_decode_string(const char *p, const char *end) {
+  NStrBuf b; n_sb_init(&b);
+  if (p < end && *p == '"') p++;
+  while (p < end && *p != '"') {
+    if (*p == '\\' && p + 1 < end) {
+      p++;
+      char e = *p++;
+      if (e == 'n') n_sb_putc(&b, '\n');
+      else if (e == 'r') n_sb_putc(&b, '\r');
+      else if (e == 't') n_sb_putc(&b, '\t');
+      else if (e == 'b') n_sb_putc(&b, '\b');
+      else if (e == 'f') n_sb_putc(&b, '\f');
+      else if (e == 'u' && p + 4 <= end) {
+        unsigned cp = 0;
+        for (int i = 0; i < 4; i++) { char h = *p++; cp <<= 4; if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0'); else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10); else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10); }
+        n_json_utf8(&b, cp);
+      } else n_sb_putc(&b, e);
+    } else n_sb_putc(&b, *p++);
+  }
+  return n_sb_finish(&b);
+}
+static bool n_json_key_eq(const char *ks, const char *ke, NStr *key) {
+  NStr *dec = n_json_decode_string(ks, ke);
+  bool eq = dec->len == (key ? key->len : 0) && (dec->len == 0 || memcmp(dec->data, key->data, (size_t)dec->len) == 0);
+  n_gc_free(dec);
+  return eq;
+}
+static const char *n_json_member(NStr *text, NStr *key, const char **endOut) {
+  const char *p = n_json_ws(text ? text->data : "");
+  const char *end = (text ? text->data + text->len : p);
+  if (*p != '{') return NULL;
+  p = n_json_ws(p + 1);
+  if (*p == '}') return NULL;
+  while (p < end) {
+    p = n_json_ws(p);
+    if (*p != '"') return NULL;
+    const char *ks = p, *ke = n_json_skip_value(p);
+    p = n_json_ws(ke);
+    if (*p != ':') return NULL;
+    p = n_json_ws(p + 1);
+    const char *ve = n_json_skip_value(p);
+    if (n_json_key_eq(ks, ke, key)) { if (endOut) *endOut = ve; return p; }
+    p = n_json_ws(ve);
+    if (*p == ',') { p++; continue; }
+    return NULL;
+  }
+  return NULL;
+}
+static bool n_json_has(NStr *text, NStr *key) { return n_json_member(text, key, NULL) != NULL; }
+static NStr *n_json_get_str(NStr *text, NStr *key) {
+  const char *end = NULL;
+  const char *v = n_json_member(text, key, &end);
+  if (!v || *v != '"') return n_str_from_cstr("");
+  return n_json_decode_string(v, end);
+}
+static NStr *n_json_get_raw(NStr *text, NStr *key) {
+  const char *end = NULL;
+  const char *v = n_json_member(text, key, &end);
+  if (!v) return n_str_from_cstr("");
+  return n_str_new(v, (int64_t)(end - v));
+}
+static int64_t n_json_get_i64(NStr *text, NStr *key) {
+  const char *end = NULL;
+  const char *v = n_json_member(text, key, &end);
+  if (!v) return 0;
+  char tmp[64]; size_t n = (size_t)(end - v); if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+  memcpy(tmp, v, n); tmp[n] = 0;
+  return (int64_t)strtoll(tmp, NULL, 10);
+}
+static double n_json_get_f64(NStr *text, NStr *key) {
+  const char *end = NULL;
+  const char *v = n_json_member(text, key, &end);
+  if (!v) return 0.0;
+  char tmp[64]; size_t n = (size_t)(end - v); if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+  memcpy(tmp, v, n); tmp[n] = 0;
+  return strtod(tmp, NULL);
+}
+static bool n_json_get_bool(NStr *text, NStr *key) {
+  const char *end = NULL;
+  const char *v = n_json_member(text, key, &end);
+  return v && strncmp(v, "true", 4) == 0;
+}
+static NList *n_json_keys(NStr *text) {
+  NList *out = n_list_new(N_LIST_STR);
+  const char *p = n_json_ws(text ? text->data : "");
+  const char *end = (text ? text->data + text->len : p);
+  if (*p != '{') return out;
+  p = n_json_ws(p + 1);
+  if (*p == '}') return out;
+  while (p < end) {
+    p = n_json_ws(p);
+    if (*p != '"') break;
+    const char *ks = p, *ke = n_json_skip_value(p);
+    NStr *k = n_json_decode_string(ks, ke);
+    n_list_push_p(out, (void *)k);
+    p = n_json_ws(ke);
+    if (*p != ':') break;
+    p = n_json_ws(p + 1);
+    p = n_json_skip_value(p);
+    p = n_json_ws(p);
+    if (*p == ',') { p++; continue; }
+    break;
+  }
+  return out;
+}
+
+/* ---- regex (POSIX extended regular expressions) ---- */
+static bool n_regex_is_match(NStr *pat, NStr *text) {
+  regex_t re;
+  if (regcomp(&re, n_cstr(pat), REG_EXTENDED) != 0) n_fail("invalid regular expression");
+  int rc = regexec(&re, n_cstr(text), 0, NULL, 0);
+  regfree(&re);
+  return rc == 0;
+}
+static NStr *n_regex_find(NStr *pat, NStr *text) {
+  regex_t re;
+  if (regcomp(&re, n_cstr(pat), REG_EXTENDED) != 0) n_fail("invalid regular expression");
+  regmatch_t m;
+  if (regexec(&re, n_cstr(text), 1, &m, 0) != 0 || m.rm_so < 0) { regfree(&re); return n_str_from_cstr(""); }
+  NStr *out = n_str_new(n_cstr(text) + m.rm_so, (int64_t)(m.rm_eo - m.rm_so));
+  regfree(&re);
+  return out;
+}
+static NStr *n_regex_replace(NStr *pat, NStr *text, NStr *rep) {
+  regex_t re;
+  if (regcomp(&re, n_cstr(pat), REG_EXTENDED) != 0) n_fail("invalid regular expression");
+  const char *s = n_cstr(text);
+  const char *p = s;
+  NStrBuf b; n_sb_init(&b);
+  for (;;) {
+    regmatch_t m;
+    if (regexec(&re, p, 1, &m, 0) != 0 || m.rm_so < 0) break;
+    n_sb_putn(&b, p, (size_t)m.rm_so);
+    n_sb_putn(&b, n_cstr(rep), (size_t)(rep ? rep->len : 0));
+    if (m.rm_eo == m.rm_so) {
+      if (!*p) break;
+      n_sb_putc(&b, *p);
+      p++;
+    } else p += m.rm_eo;
+  }
+  n_sb_puts(&b, p);
+  regfree(&re);
+  return n_sb_finish(&b);
+}
+
+/* ---- HTTP client (http:// only; one request per call) ---- */
+static bool n_http_ci_has(const char *hay, size_t n, const char *needle) {
+  size_t nl = strlen(needle);
+  if (nl == 0 || n < nl) return false;
+  for (size_t i = 0; i + nl <= n; i++) {
+    size_t j = 0;
+    while (j < nl && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) j++;
+    if (j == nl) return true;
+  }
+  return false;
+}
+static NStr *n_http_request(const char *method, NStr *url, NStr *body) {
+  const char *u = n_cstr(url);
+  if (strncmp(u, "https://", 8) == 0) n_fail("https is not supported by the 0.1 HTTP client; use http://");
+  if (strncmp(u, "http://", 7) != 0) n_fail("HTTP URL must start with http://");
+  const char *p = u + 7;
+  const char *slash = strchr(p, '/');
+  const char *hostEnd = slash ? slash : p + strlen(p);
+  char host[256];
+  size_t hl = (size_t)(hostEnd - p);
+  if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+  memcpy(host, p, hl); host[hl] = 0;
+  char port[16] = "80";
+  char *colon = strchr(host, ':');
+  if (colon) { strncpy(port, colon + 1, sizeof(port) - 1); port[sizeof(port) - 1] = 0; *colon = 0; }
+  const char *path = slash ? slash : "/";
+  struct addrinfo hints, *res = NULL;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host, port, &hints, &res) != 0 || !res) n_fail("HTTP host lookup failed");
+  int fd = -1;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+    close(fd); fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) n_fail("HTTP connect failed");
+  size_t blen = body ? (size_t)body->len : 0;
+  size_t cap = strlen(method) + strlen(path) + strlen(host) + 512 + blen + 32;
+  char *req = (char *)malloc(cap);
+  if (!req) { close(fd); n_fail("out of memory"); }
+  int rl;
+  if (body) rl = snprintf(req, cap, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Length: %zu\r\nContent-Type: text/plain\r\n\r\n", method, path, host, blen);
+  else rl = snprintf(req, cap, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", method, path, host);
+  if (body && blen) memcpy(req + rl, body->data, blen);
+  size_t sent = 0, total = (size_t)rl + blen;
+  while (sent < total) {
+    ssize_t w = send(fd, req + sent, total - sent, 0);
+    if (w <= 0) { free(req); close(fd); n_fail("HTTP send failed"); }
+    sent += (size_t)w;
+  }
+  free(req);
+  size_t rcap = 4096, rlen = 0;
+  char *rbuf = (char *)malloc(rcap);
+  if (!rbuf) { close(fd); n_fail("out of memory"); }
+  for (;;) {
+    if (rlen + 1 >= rcap) {
+      rcap *= 2;
+      char *nb = (char *)realloc(rbuf, rcap);
+      if (!nb) { free(rbuf); close(fd); n_fail("out of memory"); }
+      rbuf = nb;
+    }
+    ssize_t n = recv(fd, rbuf + rlen, rcap - rlen - 1, 0);
+    if (n < 0) { free(rbuf); close(fd); n_fail("HTTP receive failed"); }
+    if (n == 0) break;
+    rlen += (size_t)n;
+  }
+  close(fd);
+  rbuf[rlen] = 0;
+  char *sep = strstr(rbuf, "\r\n\r\n");
+  char *bstart = sep ? sep + 4 : rbuf;
+  size_t bodylen = (size_t)(rbuf + rlen - bstart);
+  NStr *out;
+  if (sep && n_http_ci_has(rbuf, (size_t)(sep - rbuf), "Transfer-Encoding: chunked")) {
+    NStrBuf b; n_sb_init(&b);
+    char *q = bstart, *lim = rbuf + rlen;
+    while (q < lim) {
+      char *lineEnd = strstr(q, "\r\n");
+      if (!lineEnd) break;
+      long sz = strtol(q, NULL, 16);
+      q = lineEnd + 2;
+      if (sz <= 0) break;
+      if (q + sz > lim) sz = (long)(lim - q);
+      n_sb_putn(&b, q, (size_t)sz);
+      q += sz;
+      if (q + 2 <= lim && q[0] == '\r' && q[1] == '\n') q += 2;
+    }
+    out = n_sb_finish(&b);
+  } else {
+    out = n_str_new(bstart, (int64_t)bodylen);
+  }
+  free(rbuf);
+  return out;
+}
+static NStr *n_http_get(NStr *url) { return n_http_request("GET", url, NULL); }
+static NStr *n_http_post(NStr *url, NStr *body) { return n_http_request("POST", url, body); }
+
+
+static int64_t n_mem_live_bytes(void) { return (int64_t)n_heap_bytes; }
+static int64_t n_mem_live_objects(void) {
+  int64_t n = 0;
+  for (NObj *o = n_objs; o; o = o->next) n++;
+  return n;
+}
+
+`;
+
+// compiler/src/codegen_c.ts
+function cStr(s) {
+  let out = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (ch === "\\") out += "\\\\";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "	") out += "\\t";
+    else if (ch === "\r") out += "\\r";
+    else if (c < 32 || c === 127) out += "\\" + c.toString(8).padStart(3, "0");
+    else out += ch;
+  }
+  return out + '"';
+}
+function cTy(t) {
+  switch (t) {
+    case "i64":
+      return "int64_t";
+    case "f64":
+      return "double";
+    case "bool":
+      return "bool";
+    case "str":
+      return "NStr*";
+    case "cstr":
+      return "const char*";
+    case "raw":
+      return "NRaw*";
+    case "void":
+      return "void";
+    case UNKNOWN:
+      return "int64_t";
+  }
+  if (tyIsList(t)) return "NList*";
+  if (t.startsWith("NC_") || t.startsWith("NS_")) return t;
+  return t;
+}
+function listKind(elem, sema) {
+  if (elem === "i64" || sema.enums.has(elem)) return 0;
+  if (elem === "f64") return 1;
+  if (elem === "bool") return 2;
+  if (elem === "str") return 3;
+  return 4;
+}
+var CGen = class {
+  constructor(program, sema, opts = {}) {
+    this.program = program;
+    this.sema = sema;
+    this.opts = opts;
+    this.computeAllocFuncs();
+  }
+  lines = [];
+  ind = 0;
+  tmp = 0;
+  diags = [];
+  scopes = [];
+  used = /* @__PURE__ */ new Set();
+  blockEligible = /* @__PURE__ */ new Map();
+  arrayArena = null;
+  cur = null;
+  allocFuncs = /* @__PURE__ */ new Set();
+  curAlloc = true;
+  inUnchecked = false;
+  // A statement only needs a GC safe point when it can allocate or call code that might allocate.
+  // Safe points stay at statement starts, so expression temporaries never need rooting.
+  pureCallName(name) {
+    return ["abs", "min", "max", "sqrt", "floor", "ceil", "round", "pow", "sin", "cos", "tan", "log", "log2", "log10", "exp", "now_ms", "alloc", "free", "raw_alloc", "raw_free"].includes(name);
+  }
+  pureMemberName(name) {
+    return ["len", "pop", "now_ms"].includes(name) || this.pureCallName(name);
+  }
+  scanFnAlloc(block, info) {
+    const scanExpr = (e) => {
+      switch (e.kind) {
+        case "str":
+        case "array":
+          info.direct = true;
+          return;
+        case "binary":
+          if (e.op === "+" && this.exprTy(e) === "str") info.direct = true;
+          scanExpr(e.left);
+          scanExpr(e.right);
+          return;
+        case "unary":
+          scanExpr(e.expr);
+          return;
+        case "structInit":
+          for (const f of e.fields) scanExpr(f.value);
+          return;
+        case "index":
+          scanExpr(e.object);
+          scanExpr(e.index);
+          return;
+        case "member":
+          scanExpr(e.object);
+          return;
+        case "call": {
+          for (const a of e.args) scanExpr(a);
+          if (e.callee.kind === "ident") {
+            const name = e.callee.name;
+            if (this.sema.funcs.has(name)) info.calls.add(name);
+            else if (this.sema.classes.has(name)) info.direct = true;
+            else if (name === "print" || this.pureCallName(name)) {
+            } else info.direct = true;
+          } else if (e.callee.kind === "member") {
+            scanExpr(e.callee.object);
+            if (!this.pureMemberName(e.callee.name)) info.direct = true;
+          } else {
+            scanExpr(e.callee);
+            info.direct = true;
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    };
+    const scanStmt = (st) => {
+      switch (st.kind) {
+        case "let":
+          if (st.value) scanExpr(st.value);
+          else {
+            const ty = st.ty;
+            if (ty && (ty === "str" || tyIsList(ty))) info.direct = true;
+          }
+          return;
+        case "assign":
+          if (st.op === "+=" && this.exprTy(st.target) === "str") info.direct = true;
+          scanExpr(st.target);
+          scanExpr(st.value);
+          return;
+        case "expr":
+          scanExpr(st.expr);
+          return;
+        case "return":
+          if (st.value) scanExpr(st.value);
+          return;
+        case "fail":
+          if (st.value) scanExpr(st.value);
+          return;
+        case "if":
+          scanExpr(st.cond);
+          scanBlock(st.then);
+          if (st.else) {
+            if (st.else.kind === "block") scanBlock(st.else);
+            else scanStmt(st.else);
+          }
+          return;
+        case "while":
+          scanExpr(st.cond);
+          scanBlock(st.body);
+          return;
+        case "forRange":
+          scanExpr(st.start);
+          scanExpr(st.end);
+          scanBlock(st.body);
+          return;
+        case "forEach":
+          scanExpr(st.iterable);
+          scanBlock(st.body);
+          return;
+        case "block":
+          scanBlock(st.body);
+          return;
+        case "unchecked":
+          scanBlock(st.body);
+          return;
+        case "arena":
+          scanBlock(st.body);
+          return;
+        case "defer":
+          return;
+        default:
+          return;
+      }
+    };
+    const scanBlock = (b) => {
+      for (const st of b.stmts) scanStmt(st);
+    };
+    scanBlock(block);
+  }
+  computeAllocFuncs() {
+    const direct = /* @__PURE__ */ new Map();
+    const calls = /* @__PURE__ */ new Map();
+    for (const [name, fn] of this.sema.funcs) {
+      if (fn.decl.isExtern) {
+        direct.set(name, true);
+        calls.set(name, /* @__PURE__ */ new Set());
+        continue;
+      }
+      const info = { direct: false, calls: /* @__PURE__ */ new Set() };
+      this.scanFnAlloc(fn.decl.body, info);
+      direct.set(name, info.direct);
+      calls.set(name, info.calls);
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [name, set] of calls) {
+        if (direct.get(name)) continue;
+        for (const c of set) if (direct.get(c)) {
+          direct.set(name, true);
+          changed = true;
+          break;
+        }
+      }
+    }
+    this.allocFuncs = new Set([...direct].filter(([, v]) => v).map(([k]) => k));
+  }
+  bodyHasAlloc(stmts) {
+    const scanExpr = (e) => {
+      if (e.kind === "call") {
+        if (e.callee.kind === "ident" && e.callee.name === "alloc") return true;
+        if (e.args.some(scanExpr)) return true;
+      }
+      if (e.kind === "binary") return scanExpr(e.left) || scanExpr(e.right);
+      if (e.kind === "unary") return scanExpr(e.expr);
+      if (e.kind === "index") return scanExpr(e.object) || scanExpr(e.index);
+      if (e.kind === "structInit") return e.fields.some((f) => scanExpr(f.value));
+      if (e.kind === "array") return e.items.some(scanExpr);
+      if (e.kind === "member") return scanExpr(e.object);
+      return false;
+    };
+    const scanStmt = (st) => {
+      switch (st.kind) {
+        case "let":
+          return !!st.value && scanExpr(st.value);
+        case "assign":
+          return scanExpr(st.target) || scanExpr(st.value);
+        case "expr":
+          return scanExpr(st.expr);
+        case "return":
+          return !!st.value && scanExpr(st.value);
+        case "fail":
+          return !!st.value && scanExpr(st.value);
+        case "if":
+          return scanExpr(st.cond) || st.then.stmts.some(scanStmt) || (st.else ? st.else.kind === "block" ? st.else.stmts.some(scanStmt) : scanStmt(st.else) : false);
+        case "while":
+          return scanExpr(st.cond) || st.body.stmts.some(scanStmt);
+        case "forRange":
+          return scanExpr(st.start) || scanExpr(st.end) || st.body.stmts.some(scanStmt);
+        case "forEach":
+          return scanExpr(st.iterable) || st.body.stmts.some(scanStmt);
+        case "block":
+        case "unchecked":
+        case "arena":
+          return st.body.stmts.some(scanStmt);
+        default:
+          return false;
+      }
+    };
+    return stmts.some(scanStmt);
+  }
+  rawMode() {
+    switch (this.sema.settings.allocator) {
+      case "frame":
+        return 1;
+      case "pool":
+        return 2;
+      case "c":
+        return 3;
+      default:
+        return 0;
+    }
+  }
+  modeSetup() {
+    return `n_set_raw_mode(${this.rawMode()}, ${this.sema.settings.frameLimit}LL);`;
+  }
+  exprMayAlloc(e) {
+    if (!e) return false;
+    switch (e.kind) {
+      case "str":
+      case "array":
+        return true;
+      case "binary":
+        if (e.op === "+" && this.exprTy(e) === "str") return true;
+        return this.exprMayAlloc(e.left) || this.exprMayAlloc(e.right);
+      case "unary":
+        return this.exprMayAlloc(e.expr);
+      case "structInit":
+        return e.fields.some((f) => this.exprMayAlloc(f.value));
+      case "index":
+        return this.exprMayAlloc(e.object) || this.exprMayAlloc(e.index);
+      case "member":
+        return this.exprMayAlloc(e.object);
+      case "call": {
+        if (e.args.some((a) => this.exprMayAlloc(a))) return true;
+        if (e.callee.kind === "ident") {
+          const name = e.callee.name;
+          if (this.sema.funcs.has(name)) return this.allocFuncs.has(name);
+          if (this.sema.classes.has(name)) return true;
+          if (name === "print" || this.pureCallName(name)) return false;
+          return true;
+        }
+        if (e.callee.kind === "member") {
+          if (this.exprMayAlloc(e.callee.object)) return true;
+          return !this.pureMemberName(e.callee.name);
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  stmtMayAlloc(s) {
+    switch (s.kind) {
+      case "let": {
+        if (s.value) return this.exprMayAlloc(s.value);
+        const ty = s.ty;
+        return !!ty && (ty === "str" || tyIsList(ty));
+      }
+      case "assign":
+        if (s.op === "+=" && this.exprTy(s.target) === "str") return true;
+        return this.exprMayAlloc(s.target) || this.exprMayAlloc(s.value);
+      case "expr":
+        return this.exprMayAlloc(s.expr);
+      case "return":
+        return this.exprMayAlloc(s.value);
+      case "fail":
+        return this.exprMayAlloc(s.value);
+      case "if":
+        return this.exprMayAlloc(s.cond) || s.then.stmts.some((x) => this.stmtMayAlloc(x)) || (s.else ? s.else.kind === "block" ? s.else.stmts.some((x) => this.stmtMayAlloc(x)) : this.stmtMayAlloc(s.else) : false);
+      case "while":
+        return this.exprMayAlloc(s.cond) || s.body.stmts.some((x) => this.stmtMayAlloc(x));
+      case "forRange":
+        return this.exprMayAlloc(s.start) || this.exprMayAlloc(s.end) || s.body.stmts.some((x) => this.stmtMayAlloc(x));
+      case "forEach":
+        return this.exprMayAlloc(s.iterable) || s.body.stmts.some((x) => this.stmtMayAlloc(x));
+      case "block":
+        return s.body.stmts.some((x) => this.stmtMayAlloc(x));
+      case "unchecked":
+        return s.body.stmts.some((x) => this.stmtMayAlloc(x));
+      case "arena":
+        return s.body.stmts.some((x) => this.stmtMayAlloc(x));
+      case "defer":
+        return false;
+      default:
+        return false;
+    }
+  }
+  emit(s) {
+    this.lines.push("  ".repeat(this.ind) + s);
+  }
+  fresh(prefix) {
+    return "_" + prefix + ++this.tmp;
+  }
+  unique(base) {
+    let n = base;
+    let k = 1;
+    while (this.used.has(n)) n = `${base}_${++k}`;
+    this.used.add(n);
+    return n;
+  }
+  exprTy(e) {
+    return this.sema.exprTy.get(e) ?? UNKNOWN;
+  }
+  structName(name) {
+    return `NS_${name}`;
+  }
+  className(name) {
+    return `NC_${name}`;
+  }
+  ownType(t) {
+    if (t === UNKNOWN) return "int64_t";
+    if (t === "raw") return "NRaw*";
+    if (tyIsList(t)) return "NList*";
+    if (this.sema.structs.has(t)) return this.structName(t);
+    if (this.sema.classes.has(t)) return this.className(t) + "*";
+    if (this.sema.enums.has(t)) return "int64_t";
+    return cTy(t);
+  }
+  classOrder() {
+    const order = [];
+    const seen = /* @__PURE__ */ new Set();
+    const visit = (name) => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      const c = this.sema.classes.get(name);
+      if (c?.parent) visit(c.parent);
+      order.push(name);
+    };
+    for (const name of this.sema.classes.keys()) visit(name);
+    return order;
+  }
+  structOrder() {
+    const order = [];
+    const state = /* @__PURE__ */ new Map();
+    const visit = (name) => {
+      const st = state.get(name) ?? 0;
+      if (st === 2) return;
+      if (st === 1) {
+        const info2 = this.sema.structs.get(name);
+        this.diags.push(diag("E031", `The struct \`${name}\` contains itself by value.`, info2.decl.loc, "Use a class, or store the value in a list.", "type"));
+        return;
+      }
+      state.set(name, 1);
+      const info = this.sema.structs.get(name);
+      for (const f of info.fields) if (this.sema.structs.has(f.ty)) visit(f.ty);
+      state.set(name, 2);
+      order.push(name);
+    };
+    for (const name of this.sema.structs.keys()) visit(name);
+    return order;
+  }
+  ownMethods() {
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const [name, s] of this.sema.structs) {
+      for (const m of s.methods.values()) {
+        if (m.implOwner === name && !seen.has(m)) {
+          seen.add(m);
+          out.push({ kind: "struct", owner: name, m });
+        }
+      }
+    }
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name);
+      for (const m of c.methods.values()) {
+        if (m.implOwner === name && !seen.has(m)) {
+          seen.add(m);
+          out.push({ kind: "class", owner: name, m });
+        }
+      }
+      if (c.ctorOwn && !seen.has(c.ctorOwn)) {
+        seen.add(c.ctorOwn);
+        out.push({ kind: "class", owner: name, m: c.ctorOwn });
+      }
+    }
+    return out;
+  }
+  methodCName(m) {
+    return `nm_${m.implOwner}_${m.name}`;
+  }
+  methodParamsC(kind, owner, m) {
+    const selfC = kind === "class" ? `${this.className(owner)}*` : `${this.structName(owner)}*`;
+    const out = [`${selfC} self`];
+    const hasSelf = m.decl.params.length > 0 && m.decl.params[0].name === "self";
+    const declParams = hasSelf ? m.decl.params.slice(1) : m.decl.params;
+    declParams.forEach((p, i) => {
+      out.push(`${this.ownType(m.params[i] ?? "i64")} p_${p.name}`);
+    });
+    return out;
+  }
+  run() {
+    this.lines.push(RUNTIME_C);
+    this.emitTypedefs();
+    this.emitVtableTypes();
+    this.emitStructDefs();
+    this.emitClassDefs();
+    this.emitClassDescs();
+    this.emitPrototypes();
+    if (this.sema.settings.allocator === "custom" && this.sema.settings.freeFn) {
+      this.emit(`static void n_custom_free_cleanup(NRaw ***slot) { if (slot && *slot) { nf_${this.sema.settings.freeFn}(**slot); **slot = NULL; *slot = NULL; } }`);
+      this.emit("");
+    }
+    this.emitVtables();
+    this.emitFunctions();
+    this.emitMakes();
+    if (this.opts.testMode) this.emitTestRunner();
+    else this.emitMainWrapper();
+    return { code: this.lines.join("\n") + "\n", diagnostics: this.diags };
+  }
+  emitTypedefs() {
+    for (const name of this.structOrder()) this.emit(`typedef struct ${this.structName(name)} ${this.structName(name)};`);
+    for (const name of this.classOrder()) this.emit(`typedef struct ${this.className(name)} ${this.className(name)};`);
+    this.emit("");
+  }
+  emitVtableTypes() {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name);
+      if (c.vtableOrder.length === 0) {
+        this.emit(`typedef struct { int _unused; } NV_${name};`);
+      } else {
+        const slots = c.vtableOrder.map((m) => `void (*m_${m})(void);`);
+        this.emit(`typedef struct { ${slots.join(" ")} } NV_${name};`);
+      }
+    }
+    this.emit("");
+  }
+  emitStructDefs() {
+    for (const name of this.structOrder()) {
+      const info = this.sema.structs.get(name);
+      if (info.fields.length === 0) {
+        this.emit(`struct ${this.structName(name)} { int _empty; };`);
+        continue;
+      }
+      this.emit(`struct ${this.structName(name)} {`);
+      this.ind++;
+      for (const f of info.fields) this.emit(`${this.ownType(f.ty)} ${f.name};`);
+      this.ind--;
+      this.emit("};");
+    }
+    this.emit("");
+  }
+  emitClassDefs() {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name);
+      this.emit(`struct ${this.className(name)} {`);
+      this.ind++;
+      this.emit("void *vt;");
+      for (const f of c.fields) this.emit(`${this.ownType(f.ty)} ${f.name};`);
+      this.ind--;
+      this.emit("};");
+    }
+    this.emit("");
+  }
+  fieldOffsetExprs(t, base) {
+    if (this.isGcTy(t)) return [base];
+    if (this.sema.structs.has(t)) {
+      const info = this.sema.structs.get(t);
+      const out = [];
+      for (const f of info.fields) out.push(...this.fieldOffsetExprs(f.ty, `${base} + offsetof(${this.structName(t)}, ${f.name})`));
+      return out;
+    }
+    return [];
+  }
+  classPointerOffsets(name) {
+    const c = this.sema.classes.get(name);
+    const out = [];
+    for (const f of c.fields) out.push(...this.fieldOffsetExprs(f.ty, `offsetof(${this.className(name)}, ${f.name})`));
+    return out;
+  }
+  emitClassDescs() {
+    for (const name of this.classOrder()) {
+      const offs = this.classPointerOffsets(name);
+      if (offs.length > 0) this.emit(`static const uint32_t ndesc_${name}[] = { ${offs.join(", ")} };`);
+    }
+    this.emit("");
+  }
+  fnCName(d) {
+    if (d.isExport || d.isExtern) return d.name;
+    return `nf_${d.name}`;
+  }
+  emitPrototypes() {
+    for (const fn of this.sema.funcs.values()) {
+      const d = fn.decl;
+      const ret = this.ownType(fn.returnType);
+      const params = d.params.map((p, i) => `${this.ownType(fn.params[i] ?? "i64")} p_${p.name}`);
+      const sig = `(${params.length ? params.join(", ") : "void"})`;
+      if (d.isExtern) this.emit(`extern ${ret} ${this.fnCName(d)}${sig};`);
+      else if (d.isExport) this.emit(`${ret} ${this.fnCName(d)}${sig};`);
+      else this.emit(`static ${ret} ${this.fnCName(d)}${sig};`);
+    }
+    for (const w of this.ownMethods()) {
+      const ret = w.m.name === "new" ? "void" : this.ownType(w.m.returnType);
+      this.emit(`static ${ret} ${this.methodCName(w.m)}(${this.methodParamsC(w.kind, w.owner, w.m).join(", ")});`);
+    }
+    for (const name of this.classOrder()) {
+      const ctor = this.sema.effectiveCtor(name);
+      const params = (ctor?.params ?? []).map((t, i) => `${this.ownType(t)} a${i}`);
+      this.emit(`static ${this.className(name)}* nm_${name}_make(${params.length ? params.join(", ") : "void"});`);
+    }
+    const tests = this.program.decls.filter((d) => d.kind === "test");
+    if (this.opts.testMode) {
+      tests.forEach((_t, i) => this.emit(`static void nt_${i}(void);`));
+    }
+    this.emit("");
+  }
+  emitVtables() {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name);
+      if (c.vtableOrder.length === 0) {
+        this.emit(`static const NV_${name} nvt_${name} = { 0 };`);
+        continue;
+      }
+      const slots = c.vtableOrder.map((m) => {
+        const mi = c.methods.get(m);
+        return `(void (*)(void))${this.methodCName(mi)}`;
+      });
+      this.emit(`static const NV_${name} nvt_${name} = { ${slots.join(", ")} };`);
+    }
+    this.emit("");
+  }
+  emitFunctions() {
+    for (const fn of this.sema.funcs.values()) {
+      const d = fn.decl;
+      if (d.isExtern) continue;
+      const isStatic = !d.isExport;
+      this.scopes = [/* @__PURE__ */ new Map()];
+      this.used = /* @__PURE__ */ new Set();
+      const params = [];
+      const paramRoots = [];
+      d.params.forEach((p, i) => {
+        const ty = fn.params[i] ?? "i64";
+        const c = this.unique("p_" + p.name);
+        this.scopes[0].set(p.name, { c, ty });
+        params.push(`${this.ownType(ty)} ${c}`);
+        paramRoots.push({ c, ty });
+      });
+      this.cur = { retTy: fn.returnType, selfOwner: null, selfKind: null, name: d.name, file: this.opts.file ?? "<input>", isTest: false };
+      this.curAlloc = this.allocFuncs.has(d.name);
+      this.emit(`${isStatic ? "static " : ""}${this.ownType(fn.returnType)} ${this.fnCName(d)}(${params.length ? params.join(", ") : "void"}) {`);
+      this.ind++;
+      for (const r of paramRoots) this.emitRoots(r.c, r.ty);
+      if (this.sema.settings.allocator === "frame" && this.bodyHasAlloc(d.body.stmts)) this.emit(`N_FRAME(${this.fresh("frame")});`);
+      this.genStmtsWithMap(d.body.stmts);
+      this.ind--;
+      this.emit("}");
+      this.emit("");
+    }
+    for (const w of this.ownMethods()) {
+      this.genMethod(w.kind, w.owner, w.m);
+    }
+    if (this.opts.testMode) {
+      const tests = this.program.decls.filter((d) => d.kind === "test");
+      tests.forEach((t, i) => {
+        this.scopes = [/* @__PURE__ */ new Map()];
+        this.used = /* @__PURE__ */ new Set();
+        this.cur = { retTy: "void", selfOwner: null, selfKind: null, name: t.name, file: this.opts.file ?? "<input>", isTest: true };
+        this.curAlloc = true;
+        this.emit(`static void nt_${i}(void) {`);
+        this.ind++;
+        if (this.sema.settings.allocator === "frame" && this.bodyHasAlloc(t.body.stmts)) this.emit(`N_FRAME(${this.fresh("frame")});`);
+        this.genStmtsWithMap(t.body.stmts);
+        this.ind--;
+        this.emit("}");
+        this.emit("");
+      });
+    }
+  }
+  genMethod(kind, owner, m) {
+    this.scopes = [/* @__PURE__ */ new Map()];
+    this.used = /* @__PURE__ */ new Set();
+    const hasSelf = m.decl.params.length > 0 && m.decl.params[0].name === "self";
+    const declParams = hasSelf ? m.decl.params.slice(1) : m.decl.params;
+    const params = ["self"];
+    const sig = this.methodParamsC(kind, owner, m);
+    const paramRoots = [];
+    declParams.forEach((p, i) => {
+      const ty = m.params[i] ?? "i64";
+      const c = this.unique("p_" + p.name);
+      this.scopes[0].set(p.name, { c, ty });
+      params.push(c);
+      paramRoots.push({ c, ty });
+    });
+    const retTy = m.name === "new" ? "void" : m.returnType;
+    this.cur = { retTy, selfOwner: owner, selfKind: kind, name: m.name, file: this.opts.file ?? "<input>", isTest: false };
+    this.curAlloc = true;
+    this.emit(`static ${this.ownType(retTy)} ${this.methodCName(m)}(${sig.join(", ")}) {`);
+    this.ind++;
+    if (kind === "class") this.emit(`N_ROOT(${this.fresh("root")}, self);`);
+    else for (const p of this.gcLeafPaths(owner, "self", "->")) this.emit(`N_ROOT(${this.fresh("root")}, ${p});`);
+    for (const r of paramRoots) this.emitRoots(r.c, r.ty);
+    if (this.sema.settings.allocator === "frame" && this.bodyHasAlloc(m.decl.body.stmts)) this.emit(`N_FRAME(${this.fresh("frame")});`);
+    this.genStmtsWithMap(m.decl.body.stmts);
+    this.ind--;
+    this.emit("}");
+    this.emit("");
+    void params;
+  }
+  emitMakes() {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name);
+      const ctor = this.sema.effectiveCtor(name);
+      const params = (ctor?.params ?? []).map((t, i) => `${this.ownType(t)} a${i}`);
+      this.emit(`static ${this.className(name)}* nm_${name}_make(${params.length ? params.join(", ") : "void"}) {`);
+      this.ind++;
+      const self = this.fresh("self");
+      const offs = this.classPointerOffsets(name);
+      const alloc = offs.length > 0 ? `n_gc_alloc_desc(sizeof(${this.className(name)}), N_SCAN_DESC, ndesc_${name}, ${offs.length})` : `n_gc_alloc(sizeof(${this.className(name)}))`;
+      this.emit(`${this.className(name)}* ${self} = (${this.className(name)}*)${alloc};`);
+      this.emit(`N_ROOT(${this.fresh("root")}, ${self});`);
+      this.emit(`${self}->vt = (void *)&nvt_${name};`);
+      if (c.parent) {
+        const baseCtor = this.sema.effectiveCtor(c.parent);
+        if (c.ctorOwn && baseCtor && baseCtor.params.length === 0) {
+          this.emit(`${this.methodCName(baseCtor)}((${this.className(baseCtor.implOwner)}*)${self});`);
+        }
+      }
+      if (c.ctorOwn) {
+        const args = c.ctorOwn.params.map((_t, i) => `a${i}`);
+        this.emit(`${this.methodCName(c.ctorOwn)}(${[self, ...args].join(", ")});`);
+      } else if (ctor) {
+        const args = ctor.params.map((_t, i) => `a${i}`);
+        this.emit(`${this.methodCName(ctor)}((${this.className(ctor.implOwner)}*)${self}${args.length ? ", " + args.join(", ") : ""});`);
+      }
+      this.emit(`return ${self};`);
+      this.ind--;
+      this.emit("}");
+      this.emit("");
+    }
+  }
+  emitMainWrapper() {
+    const main = this.sema.funcs.get("main");
+    if (!main || main.decl.isExtern) return;
+    if (main.decl.params.length > 0) return;
+    const ret = main.returnType;
+    this.emit("int main(int argc, char **argv) {");
+    this.ind++;
+    this.emit("n_init(argc, argv);");
+    this.emit(this.modeSetup());
+    if (ret === "void") {
+      this.emit(`${this.fnCName(main.decl)}();`);
+      this.emit("n_shutdown();");
+      this.emit("return 0;");
+    } else {
+      this.emit(`${this.ownType(ret)} _rc = ${this.fnCName(main.decl)}();`);
+      this.emit("n_shutdown();");
+      this.emit("return (int)_rc;");
+    }
+    this.ind--;
+    this.emit("}");
+  }
+  emitTestRunner() {
+    const tests = this.program.decls.filter((d) => d.kind === "test");
+    if (tests.length === 0) {
+      this.emit("static const char *nt_names[] = { 0 };");
+      this.emit("static void (*nt_fns[])(void) = { 0 };");
+    } else {
+      this.emit(`static const char *nt_names[] = { ${tests.map((t) => cStr(t.name)).join(", ")} };`);
+      this.emit(`static void (*nt_fns[])(void) = { ${tests.map((_t, i) => `nt_${i}`).join(", ")} };`);
+    }
+    this.emit(`static const int nt_count = ${tests.length};`);
+    this.emit("int main(int argc, char **argv) {");
+    this.ind++;
+    this.emit("n_init(argc, argv);");
+    this.emit(this.modeSetup());
+    this.emit('if (argc > 1 && strcmp(argv[1], "--list") == 0) {');
+    this.ind++;
+    this.emit('for (int i = 0; i < nt_count; i++) printf("%s\\n", nt_names[i]);');
+    this.emit("n_shutdown();");
+    this.emit("return 0;");
+    this.ind--;
+    this.emit("}");
+    this.emit("if (argc > 1) {");
+    this.ind++;
+    this.emit("for (int i = 0; i < nt_count; i++) {");
+    this.ind++;
+    this.emit("if (strcmp(argv[1], nt_names[i]) == 0) { nt_fns[i](); n_shutdown(); return 0; }");
+    this.ind--;
+    this.emit("}");
+    this.emit('fprintf(stderr, "noctis: no test named %s\\n", argv[1]);');
+    this.emit("return 2;");
+    this.ind--;
+    this.emit("}");
+    this.emit("for (int i = 0; i < nt_count; i++) {");
+    this.ind++;
+    this.emit("nt_fns[i]();");
+    this.ind--;
+    this.emit("}");
+    this.emit("n_shutdown();");
+    this.emit("return 0;");
+    this.ind--;
+    this.emit("}");
+  }
+  // ---------- GC roots, scope freeing, and loop arenas ----------
+  isGcTy(t) {
+    return t === "str" || tyIsList(t) || this.sema.classes.has(t);
+  }
+  gcLeafPaths(t, base, sep = ".") {
+    if (this.isGcTy(t)) return [base];
+    if (this.sema.structs.has(t)) {
+      const info = this.sema.structs.get(t);
+      const out = [];
+      for (const f of info.fields) out.push(...this.gcLeafPaths(f.ty, `${base}${sep}${f.name}`, "."));
+      return out;
+    }
+    return [];
+  }
+  emitRoots(v, ty) {
+    for (const p of this.gcLeafPaths(ty, v)) this.emit(`N_ROOT(${this.fresh("root")}, ${p});`);
+  }
+  isScalarListTy(ty) {
+    if (!tyIsList(ty)) return false;
+    const e = tyListElem(ty);
+    return e === "i64" || e === "f64" || e === "bool" || this.sema.enums.has(e);
+  }
+  // True when this block uses `name` in a way that lets the value escape or be reassigned.
+  nameEscapes(name, stmts, decl) {
+    let bad = false;
+    const scanExpr = (e, ctx = "value") => {
+      if (!e || bad) return;
+      switch (e.kind) {
+        case "ident":
+          if (e.name === name && ctx === "value") bad = true;
+          return;
+        case "member": {
+          if (e.object.kind === "ident" && e.object.name === name) {
+            if (e.name === "len") {
+              scanExpr(e.object, "methodObj");
+              return;
+            }
+            bad = true;
+            return;
+          }
+          scanExpr(e.object, "value");
+          return;
+        }
+        case "call": {
+          if (e.callee.kind === "member") {
+            const m = e.callee;
+            if (m.object.kind === "ident" && m.object.name === name) {
+              if (m.name === "push" || m.name === "pop" || m.name === "len") {
+                scanExpr(m.object, "methodObj");
+                for (const a of e.args) scanExpr(a, "value");
+                return;
+              }
+              bad = true;
+              return;
+            }
+            scanExpr(e.callee, "value");
+            for (const a of e.args) scanExpr(a, "value");
+            return;
+          }
+          if (e.callee.kind === "ident" && (e.callee.name === "len" || e.callee.name === "print" || e.callee.name === "println")) {
+            for (const a of e.args) {
+              if (a.kind === "ident" && a.name === name) continue;
+              scanExpr(a, "value");
+            }
+            return;
+          }
+          scanExpr(e.callee, "value");
+          for (const a of e.args) scanExpr(a, "value");
+          return;
+        }
+        case "index":
+          if (e.object.kind === "ident" && e.object.name === name) {
+            scanExpr(e.object, "indexObj");
+            scanExpr(e.index, "value");
+            return;
+          }
+          scanExpr(e.object, "value");
+          scanExpr(e.index, "value");
+          return;
+        case "binary":
+          scanExpr(e.left, "value");
+          scanExpr(e.right, "value");
+          return;
+        case "unary":
+          scanExpr(e.expr, "value");
+          return;
+        case "structInit":
+          for (const f of e.fields) scanExpr(f.value, "value");
+          return;
+        case "array":
+          for (const it of e.items) scanExpr(it, "value");
+          return;
+        default:
+          return;
+      }
+    };
+    const scanBlock = (b) => {
+      for (const st of b.stmts) scanStmt(st);
+    };
+    const scanStmt = (st) => {
+      if (bad) return;
+      switch (st.kind) {
+        case "let":
+          if (st.name === name) {
+            if (st !== decl) bad = true;
+            else scanExpr(st.value, "value");
+            return;
+          }
+          scanExpr(st.value, "value");
+          return;
+        case "assign":
+          if (st.target.kind === "ident" && st.target.name === name) {
+            bad = true;
+            return;
+          }
+          if (st.target.kind === "index" && st.target.object.kind === "ident" && st.target.object.name === name) {
+            scanExpr(st.target.object, "indexObj");
+            scanExpr(st.target.index, "value");
+            scanExpr(st.value, "value");
+            return;
+          }
+          scanExpr(st.target, "value");
+          scanExpr(st.value, "value");
+          return;
+        case "expr":
+          scanExpr(st.expr, "value");
+          return;
+        case "return":
+          scanExpr(st.value, "value");
+          return;
+        case "if":
+          scanExpr(st.cond, "value");
+          scanBlock(st.then);
+          if (st.else) {
+            if (st.else.kind === "block") scanBlock(st.else);
+            else scanStmt(st.else);
+          }
+          return;
+        case "while":
+          scanExpr(st.cond, "value");
+          scanBlock(st.body);
+          return;
+        case "forRange":
+          scanExpr(st.start, "value");
+          scanExpr(st.end, "value");
+          if (st.varName === name) {
+            bad = true;
+            return;
+          }
+          scanBlock(st.body);
+          return;
+        case "forEach":
+          if (st.iterable.kind === "ident" && st.iterable.name === name) scanExpr(st.iterable, "iterable");
+          else scanExpr(st.iterable, "value");
+          if (st.varName === name) {
+            bad = true;
+            return;
+          }
+          scanBlock(st.body);
+          return;
+        case "block":
+          scanBlock(st.body);
+          return;
+        case "fail":
+          scanExpr(st.value, "value");
+          return;
+        default:
+          return;
+      }
+    };
+    for (const st of stmts) scanStmt(st);
+    return bad;
+  }
+  collectEligible(stmts) {
+    const map = /* @__PURE__ */ new Map();
+    for (const s of stmts) {
+      if (s.kind !== "let" || !s.value || s.value.kind !== "array") continue;
+      const ty = s.ty ?? this.exprTy(s.value);
+      if (ty === UNKNOWN || !this.isScalarListTy(ty)) continue;
+      if (this.nameEscapes(s.name, stmts, s)) continue;
+      map.set(s.name, { mode: "owned", arena: null });
+    }
+    return map;
+  }
+  genStmtsWithMap(stmts, map = this.collectEligible(stmts)) {
+    const prev = this.blockEligible;
+    this.blockEligible = map;
+    this.genStmts(stmts);
+    this.blockEligible = prev;
+  }
+  arenaForLoop(body) {
+    const map = this.collectEligible(body.stmts);
+    if (map.size === 0) return null;
+    const arena = this.fresh("arena");
+    this.emit(`N_ARENA(${arena});`);
+    for (const v of map.values()) {
+      v.mode = "arena";
+      v.arena = arena;
+    }
+    return { name: arena, map };
+  }
+  genLoopBody(body, arena) {
+    const prev = this.blockEligible;
+    this.blockEligible = arena ? arena.map : this.collectEligible(body.stmts);
+    this.genStmts(body.stmts);
+    this.blockEligible = prev;
+  }
+  // ---------- statements ----------
+  genStmts(stmts) {
+    for (const s of stmts) this.genStmt(s);
+  }
+  genStmt(s) {
+    if (this.curAlloc && this.stmtMayAlloc(s)) this.emit("n_gc_maybe();");
+    switch (s.kind) {
+      case "let": {
+        let ty = s.ty ?? (s.value ? this.exprTy(s.value) : "i64");
+        if (ty === "void") return;
+        if (ty === UNKNOWN) ty = "i64";
+        const c = this.unique("v_" + s.name);
+        const voidValue = s.value ? this.exprTy(s.value) === "void" : false;
+        const elig = this.blockEligible.get(s.name);
+        const prevArena = this.arrayArena;
+        if (elig?.mode === "arena" && elig.arena) this.arrayArena = elig.arena;
+        const code = s.value && !voidValue ? this.coerce(s.value, ty) : this.zero(ty);
+        this.arrayArena = prevArena;
+        this.emit(`${this.ownType(ty)} ${c} = ${code};`);
+        this.scopes[this.scopes.length - 1].set(s.name, { c, ty });
+        if (elig?.mode === "arena" && elig.arena) {
+        } else if (elig?.mode === "owned") {
+          this.emit(`N_OWNED(${this.fresh("own")}, ${c});`);
+        } else {
+          this.emitRoots(c, ty);
+        }
+        return;
+      }
+      case "assign": {
+        const tt = this.exprTy(s.target);
+        if (s.target.kind === "index") {
+          const listTy = this.exprTy(s.target.object);
+          if (listTy === "str") return;
+          const l = this.fresh("l");
+          const i = this.fresh("i");
+          if (listTy === "raw") {
+            this.emit(`{ NRaw* ${l} = ${this.genExpr(s.target.object)}; int64_t ${i} = ${this.genExpr(s.target.index)};`);
+            this.ind++;
+            const slot = `((${l})->data[${i}])`;
+            let val2;
+            if (s.op === "=") val2 = this.coerce(s.value, "i64");
+            else val2 = this.compoundValue(slot, s.op, s.value, "i64");
+            this.emit(`${slot} = ${val2};`);
+            this.ind--;
+            this.emit("}");
+            return;
+          }
+          const elem = tyIsList(listTy) ? tyListElem(listTy) : tt;
+          this.emit(`{ NList* ${l} = ${this.genExpr(s.target.object)}; int64_t ${i} = ${this.genExpr(s.target.index)};`);
+          this.ind++;
+          let val;
+          if (s.op === "=") val = this.coerce(s.value, elem);
+          else {
+            const cur = this.listGet(l, i, elem, this.inUnchecked);
+            val = this.compoundValue(cur, s.op, s.value, elem);
+          }
+          this.emit(`${this.listSet(l, i, elem, val, this.inUnchecked)};`);
+          this.ind--;
+          this.emit("}");
+          return;
+        }
+        const lhs = this.genLValue(s.target);
+        if (lhs === null) return;
+        if (s.op === "=") this.emit(`${lhs} = ${this.coerce(s.value, tt)};`);
+        else this.emit(`${lhs} = ${this.compoundValue(lhs, s.op, s.value, tt)};`);
+        return;
+      }
+      case "expr": {
+        const code = this.genExpr(s.expr);
+        this.emit(`${code};`);
+        return;
+      }
+      case "return": {
+        if (s.value && this.cur) this.emit(`return ${this.coerce(s.value, this.cur.retTy)};`);
+        else this.emit("return;");
+        return;
+      }
+      case "if": {
+        this.emit(`if (${this.genExpr(s.cond)}) {`);
+        this.ind++;
+        this.pushScope();
+        this.genStmtsWithMap(s.then.stmts);
+        this.popScope();
+        this.ind--;
+        if (s.else) {
+          this.emit("} else {");
+          this.ind++;
+          if (s.else.kind === "block") {
+            this.pushScope();
+            this.genStmtsWithMap(s.else.stmts);
+            this.popScope();
+          } else {
+            this.genStmt(s.else);
+          }
+          this.ind--;
+        }
+        this.emit("}");
+        return;
+      }
+      case "while": {
+        const cond = this.genExpr(s.cond);
+        const arena = this.arenaForLoop(s.body);
+        this.emit(`while (${cond}) {`);
+        this.ind++;
+        if (this.sema.settings.allocator === "frame" && this.bodyHasAlloc(s.body.stmts)) this.emit(`N_FRAME(${this.fresh("frame")});`);
+        if (arena) {
+          this.emit(`n_arena_reset(&${arena.name});`);
+          this.emit("n_gc_maybe();");
+        }
+        this.pushScope();
+        this.genLoopBody(s.body, arena);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+      case "forRange": {
+        const start = this.coerce(s.start, "i64");
+        const end = this.coerce(s.end, "i64");
+        const arena = this.arenaForLoop(s.body);
+        this.pushScope();
+        const v = this.unique("v_" + s.varName);
+        const endTmp = this.fresh("end");
+        this.emit(`for (int64_t ${v} = ${start}, ${endTmp} = ${end}; ${v} < ${endTmp}; ${v}++) {`);
+        this.scopes[this.scopes.length - 1].set(s.varName, { c: v, ty: "i64" });
+        this.ind++;
+        if (this.sema.settings.allocator === "frame" && this.bodyHasAlloc(s.body.stmts)) this.emit(`N_FRAME(${this.fresh("frame")});`);
+        if (arena) {
+          this.emit(`n_arena_reset(&${arena.name});`);
+          this.emit("n_gc_maybe();");
+        }
+        this.genLoopBody(s.body, arena);
+        this.ind--;
+        this.emit("}");
+        this.popScope();
+        return;
+      }
+      case "forEach": {
+        const itTy = this.exprTy(s.iterable);
+        const elem = tyIsList(itTy) ? tyListElem(itTy) : UNKNOWN;
+        const list = this.fresh("it");
+        const idx = this.fresh("idx");
+        const iterCode = this.genExpr(s.iterable);
+        this.emit(`{ NList* ${list} = ${iterCode};`);
+        this.ind++;
+        this.emit(`N_ROOT(${this.fresh("root")}, ${list});`);
+        const arena = this.arenaForLoop(s.body);
+        this.emit(`for (int64_t ${idx} = 0; ${idx} < ${list}->len; ${idx}++) {`);
+        this.ind++;
+        if (this.sema.settings.allocator === "frame" && this.bodyHasAlloc(s.body.stmts)) this.emit(`N_FRAME(${this.fresh("frame")});`);
+        if (arena) {
+          this.emit(`n_arena_reset(&${arena.name});`);
+          this.emit("n_gc_maybe();");
+        }
+        this.pushScope();
+        const v = this.unique("v_" + s.varName);
+        this.emit(`${this.ownType(elem)} ${v} = ${this.listGet(list, idx, elem)};`);
+        this.scopes[this.scopes.length - 1].set(s.varName, { c: v, ty: elem });
+        this.emitRoots(v, elem);
+        this.genLoopBody(s.body, arena);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+      case "break":
+        this.emit("break;");
+        return;
+      case "continue":
+        this.emit("continue;");
+        return;
+      case "fail": {
+        if (!s.value) {
+          this.emit('n_fail("failed");');
+          return;
+        }
+        if (s.value.kind === "ident") {
+          this.emit(`n_fail(${cStr(s.value.name)});`);
+          return;
+        }
+        this.emit(`n_fail_str(${this.genExpr(s.value)});`);
+        return;
+      }
+      case "block": {
+        this.emit("{");
+        this.ind++;
+        this.pushScope();
+        this.genStmtsWithMap(s.body.stmts);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+      case "defer": {
+        const inner = s.stmt;
+        if (inner.kind === "expr" && inner.expr.kind === "call" && inner.expr.args[0]) {
+          const lv = this.genLValue(inner.expr.args[0]);
+          const cleanup = this.sema.settings.allocator === "custom" ? "n_custom_free_cleanup" : "n_raw_defer_cleanup";
+          if (lv !== null) this.emit(`NRaw **${this.fresh("defer")} __attribute__((cleanup(${cleanup}))) = &${lv};`);
+        }
+        return;
+      }
+      case "unchecked": {
+        this.emit("{");
+        this.ind++;
+        this.pushScope();
+        const prevU = this.inUnchecked;
+        this.inUnchecked = true;
+        this.genStmtsWithMap(s.body.stmts);
+        this.inUnchecked = prevU;
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+      case "arena": {
+        this.emit("{");
+        this.ind++;
+        this.emit(`N_FRAME(${this.fresh("arena")});`);
+        this.pushScope();
+        this.genStmtsWithMap(s.body.stmts);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+    }
+  }
+  pushScope() {
+    this.scopes.push(/* @__PURE__ */ new Map());
+  }
+  popScope() {
+    this.scopes.pop();
+  }
+  compoundValue(lhs, op, value, ty) {
+    const ch = op[0];
+    if (op === "+=" && ty === "str") {
+      return `n_str_concat(${lhs}, ${this.toStringCode(value)})`;
+    }
+    if (ty === "f64") {
+      return `((double)(${lhs}) ${ch} (double)(${this.coerce(value, "f64")}))`;
+    }
+    if (ty === "i64") {
+      return `((int64_t)(${lhs}) ${ch} (int64_t)(${this.coerce(value, "i64")}))`;
+    }
+    return `(${lhs})`;
+  }
+  zero(ty) {
+    switch (ty) {
+      case "i64":
+        return "0";
+      case "f64":
+        return "0.0";
+      case "bool":
+        return "false";
+      case "str":
+        return 'n_str_lit("")';
+      case "cstr":
+        return '""';
+      case "raw":
+        return "NULL";
+      case "void":
+        return "0";
+    }
+    if (tyIsList(ty)) return `n_list_new(${listKind(tyListElem(ty), this.sema)})`;
+    if (this.sema.structs.has(ty)) return `((${this.structName(ty)}){0})`;
+    if (this.sema.classes.has(ty)) return "NULL";
+    if (this.sema.enums.has(ty)) return "0";
+    return "0";
+  }
+  genLValue(e) {
+    if (e.kind === "ident") {
+      if (e.name === "self" && this.cur?.selfOwner) return "self";
+      const res = this.sema.identRes.get(e);
+      if (res?.kind === "self") return "self";
+      if (res?.kind === "selfField") return `self->${res.name}`;
+      for (let i = this.scopes.length - 1; i >= 0; i--) {
+        const v = this.scopes[i].get(e.name);
+        if (v) return v.c;
+      }
+      return null;
+    }
+    if (e.kind === "member") {
+      const res = this.sema.memberRes.get(e);
+      if (!res || res.kind !== "field") return null;
+      const obj = this.genExpr(e.object);
+      if (this.fieldIsPointer(e.object)) return `((${obj})->${e.name})`;
+      return `((${obj}).${e.name})`;
+    }
+    return null;
+  }
+  fieldIsPointer(obj) {
+    if (obj.kind === "ident" && obj.name === "self" && this.cur?.selfKind === "struct") return true;
+    return this.sema.classes.has(this.exprTy(obj));
+  }
+  // ---------- expressions ----------
+  coerce(e, expected) {
+    const actual = this.exprTy(e);
+    let code = this.genExpr(e);
+    if (expected === "f64" && actual === "i64") code = `((double)(${code}))`;
+    else if (expected === "str" && actual === "cstr") code = `n_str_from_cstr(${code})`;
+    else if (expected === "cstr" && actual === "str") code = `n_cstr(${code})`;
+    else if (this.sema.classes.has(expected) && this.sema.classes.has(actual) && expected !== actual) {
+      code = `((${this.className(expected)}*)(${code}))`;
+    }
+    return code;
+  }
+  genArgs(args, params) {
+    return args.map((a, i) => i < params.length ? this.coerce(a, params[i]) : this.genExpr(a));
+  }
+  toStringCode(e) {
+    const ty = this.exprTy(e);
+    const code = this.genExpr(e);
+    if (ty === "str") return code;
+    if (ty === "i64" || this.sema.enums.has(ty)) return `n_from_i64((int64_t)(${code}))`;
+    if (ty === "f64") return `n_from_f64((double)(${code}))`;
+    if (ty === "bool") return `n_from_bool((bool)(${code}))`;
+    if (ty === "cstr") return `n_str_from_cstr(${code})`;
+    return code;
+  }
+  listGet(list, idx, elem, unchecked = false) {
+    const u = unchecked ? "_unchecked" : "";
+    if (elem === "f64") return `n_list_get_f${u}(${list}, ${idx})`;
+    if (elem === "bool") return `n_list_get_b${u}(${list}, ${idx})`;
+    if (elem === "str") return `((NStr*)n_list_get_p${u}(${list}, ${idx}))`;
+    if (this.sema.classes.has(elem)) return `((${this.className(elem)}*)n_list_get_p${u}(${list}, ${idx}))`;
+    return `n_list_get_i${u}(${list}, ${idx})`;
+  }
+  listSet(list, idx, elem, val, unchecked = false) {
+    const u = unchecked ? "_unchecked" : "";
+    if (elem === "f64") return `n_list_set_f${u}(${list}, ${idx}, (double)(${val}))`;
+    if (elem === "bool") return `n_list_set_b${u}(${list}, ${idx}, (bool)(${val}))`;
+    if (elem === "str") return `n_list_set_p${u}(${list}, ${idx}, (void*)(${val}))`;
+    if (this.sema.classes.has(elem)) return `n_list_set_p${u}(${list}, ${idx}, (void*)(${val}))`;
+    return `n_list_set_i${u}(${list}, ${idx}, (int64_t)(${val}))`;
+  }
+  pushCall(elem, list, val) {
+    if (elem === "f64") return `n_list_push_f(${list}, (double)(${val}))`;
+    if (elem === "bool") return `n_list_push_b(${list}, (bool)(${val}))`;
+    if (elem === "str") return `n_list_push_p(${list}, (void*)(${val}))`;
+    if (this.sema.classes.has(elem)) return `n_list_push_p(${list}, (void*)(${val}))`;
+    if (elem === "i64" || this.sema.enums.has(elem)) return `n_list_push_i(${list}, (int64_t)(${val}))`;
+    return `n_list_push_p(${list}, (void*)(intptr_t)(${val}))`;
+  }
+  popCall(elem, list) {
+    if (elem === "f64") return `n_list_pop_f(${list})`;
+    if (elem === "bool") return `n_list_pop_b(${list})`;
+    if (elem === "str") return `((NStr*)n_list_pop_p(${list}))`;
+    if (this.sema.classes.has(elem)) return `((${this.className(elem)}*)n_list_pop_p(${list}))`;
+    if (elem === "i64" || this.sema.enums.has(elem)) return `n_list_pop_i(${list})`;
+    return "0";
+  }
+  printValue(a) {
+    const ty = this.exprTy(a);
+    const code = this.genExpr(a);
+    if (ty === "f64") return `n_print_f64((double)(${code}))`;
+    if (ty === "bool") return `n_print_bool((bool)(${code}))`;
+    if (ty === "str") return `n_print_str(${code})`;
+    if (ty === "cstr") return `n_print_cstr(${code})`;
+    if (tyIsList(ty)) return `n_print_list(${code})`;
+    return `n_print_i64((int64_t)(${code}))`;
+  }
+  printCall(args) {
+    if (args.length === 0) return "n_print_nl()";
+    const parts = [];
+    args.forEach((a, i) => {
+      if (i > 0) parts.push("n_print_space()");
+      parts.push(this.printValue(a));
+    });
+    parts.push("n_print_nl()");
+    return `(${parts.join(", ")})`;
+  }
+  genExpr(e) {
+    switch (e.kind) {
+      case "int":
+        return `((int64_t)${e.value.replace(/_/g, "")}LL)`;
+      case "float":
+        return `(${e.value.replace(/_/g, "")})`;
+      case "bool":
+        return e.value ? "true" : "false";
+      case "str":
+        return `n_str_lit(${cStr(e.value)})`;
+      case "ident": {
+        if (e.name === "self" && this.cur?.selfOwner) return "self";
+        const res = this.sema.identRes.get(e);
+        if (res?.kind === "self") return "self";
+        if (res?.kind === "selfField") return `self->${res.name}`;
+        for (let i = this.scopes.length - 1; i >= 0; i--) {
+          const v = this.scopes[i].get(e.name);
+          if (v) return v.c;
+        }
+        return "0";
+      }
+      case "member": {
+        const res = this.sema.memberRes.get(e);
+        if (!res) return "0";
+        if (res.kind === "enumVariant") return `((int64_t)${res.index})`;
+        if (res.kind === "lenProp") return `((int64_t)(${this.genExpr(e.object)})->len)`;
+        if (res.kind === "ns") return "0";
+        const obj = this.genExpr(e.object);
+        if (this.fieldIsPointer(e.object)) return `((${obj})->${e.name})`;
+        return `((${obj}).${e.name})`;
+      }
+      case "index": {
+        const ot = this.exprTy(e.object);
+        const obj = this.genExpr(e.object);
+        const idx = this.genExpr(e.index);
+        if (tyIsList(ot)) return this.listGet(obj, idx, tyListElem(ot), this.inUnchecked);
+        if (ot === "raw") return `((NRaw*)(${obj}))->data[${idx}]`;
+        if (ot === "str") return `n_str_at(${obj}, ${idx})`;
+        return "0";
+      }
+      case "unary": {
+        if (e.op === "mut" || e.op === "move") return this.genExpr(e.expr);
+        if (e.op === "-") return `(-(${this.genExpr(e.expr)}))`;
+        if (e.op === "!") return `(!(${this.genExpr(e.expr)}))`;
+        return this.genExpr(e.expr);
+      }
+      case "binary":
+        return this.genBinary(e);
+      case "structInit": {
+        const info = this.sema.structs.get(e.name);
+        if (!info) return "(int64_t)0";
+        const parts = [];
+        for (const f of e.fields) {
+          const fi = info.fieldMap.get(f.name);
+          if (!fi) continue;
+          parts.push(`.${f.name} = ${this.coerce(f.value, fi.ty)}`);
+        }
+        if (parts.length === 0) return `((${this.structName(e.name)}){0})`;
+        return `((${this.structName(e.name)}){ ${parts.join(", ")} })`;
+      }
+      case "array": {
+        const ty = this.exprTy(e);
+        const elem = tyIsList(ty) ? tyListElem(ty) : UNKNOWN;
+        const l = this.fresh("l");
+        const ctor = this.arrayArena ? `n_list_new_arena(&${this.arrayArena}, ${listKind(elem, this.sema)})` : `n_list_new(${listKind(elem, this.sema)})`;
+        const parts = [`NList* ${l} = ${ctor};`];
+        for (const it of e.items) parts.push(`${this.pushCall(elem, l, this.coerce(it, elem))};`);
+        parts.push(`${l};`);
+        return `({ ${parts.join(" ")} })`;
+      }
+      case "call":
+        return this.genCall(e);
+    }
+  }
+  genBinary(e) {
+    const op = e.op;
+    let l = this.genExpr(e.left);
+    let r = this.genExpr(e.right);
+    const lt = this.exprTy(e.left);
+    const rt = this.exprTy(e.right);
+    const wantStr = op === "+" && this.exprTy(e) === "str";
+    if (wantStr) {
+      return `n_str_concat(${this.toStringCode(e.left)}, ${this.toStringCode(e.right)})`;
+    }
+    if (op === "&&" || op === "||") {
+      return `((${l}) ${op} (${r}))`;
+    }
+    if (op === "==" || op === "!=") {
+      if (lt === "str" || rt === "str") {
+        const eq = `n_str_eq(${l}, ${r})`;
+        return op === "==" ? eq : `(!${eq})`;
+      }
+      return `((${l}) ${op} (${r}))`;
+    }
+    const numeric = lt === "f64" || rt === "f64";
+    if (numeric) {
+      l = `((double)(${l}))`;
+      r = `((double)(${r}))`;
+    }
+    return `((${l}) ${op} (${r}))`;
+  }
+  genCall(e) {
+    const res = this.sema.callRes.get(e);
+    if (!res) return "0";
+    const callee = e.callee;
+    switch (res.kind) {
+      case "func": {
+        const fn = this.sema.funcs.get(res.name);
+        if (!fn) return "0";
+        const args = this.genArgs(e.args, fn.params);
+        return `${this.fnCName(fn.decl)}(${args.join(", ")})`;
+      }
+      case "ctor": {
+        const ctor = this.sema.effectiveCtor(res.cls);
+        const args = this.genArgs(e.args, ctor?.params ?? []);
+        return `nm_${res.cls}_make(${args.join(", ")})`;
+      }
+      case "builtin":
+        return this.genBuiltin(res.name, e);
+      case "method": {
+        if (callee.kind !== "member") return "0";
+        if (res.ownerKind === "class") {
+          const cls = this.sema.classes.get(res.owner);
+          const m2 = cls.methods.get(res.method);
+          const recv = this.genExpr(callee.object);
+          const args2 = this.genArgs(e.args, m2.params);
+          const r = this.fresh("r");
+          const ret = this.ownType(m2.returnType);
+          const argTypes = [`${this.className(res.owner)}*`, ...m2.params.map((p) => this.ownType(p))].join(", ");
+          return `({ ${this.className(res.owner)}* ${r} = (${this.className(res.owner)}*)(${recv}); ((${ret} (*)(${argTypes}))((NV_${res.owner}*)${r}->vt)->m_${res.method})(${[r, ...args2].join(", ")}); })`;
+        }
+        const m = this.sema.structs.get(res.owner).methods.get(res.method);
+        const args = this.genArgs(e.args, m.params);
+        const lv = this.genLValue(callee.object);
+        if (lv !== null) return `${this.methodCName(m)}(&${lv}${args.length ? ", " + args.join(", ") : ""})`;
+        const t = this.fresh("s");
+        return `({ ${this.structName(res.owner)} ${t} = ${this.genExpr(callee.object)}; ${this.methodCName(m)}(&${t}${args.length ? ", " + args.join(", ") : ""}); })`;
+      }
+      case "strMethod": {
+        if (callee.kind !== "member") return "0";
+        return `((int64_t)(${this.genExpr(callee.object)})->len)`;
+      }
+      case "listMethod": {
+        if (callee.kind !== "member") return "0";
+        const ot = this.exprTy(callee.object);
+        const elem = tyIsList(ot) ? tyListElem(ot) : UNKNOWN;
+        const obj = this.genExpr(callee.object);
+        if (res.method === "len") return `((int64_t)(${obj})->len)`;
+        if (res.method === "push") {
+          const l = this.fresh("l");
+          const val = this.coerce(e.args[0], elem);
+          return `({ NList* ${l} = ${obj}; ${this.pushCall(elem, l, val)}; })`;
+        }
+        return this.popCall(elem, obj);
+      }
+    }
+  }
+  genBuiltin(name, e) {
+    const args = e.args;
+    const arg = (i) => args[i];
+    const firstTy = () => arg(0) ? this.exprTy(arg(0)) : UNKNOWN;
+    switch (name) {
+      case "alloc": {
+        const n = this.coerce(args[0], "i64");
+        if (this.sema.settings.allocator === "custom" && this.sema.settings.allocFn) return `nf_${this.sema.settings.allocFn}(${n})`;
+        return `n_raw_new(${n})`;
+      }
+      case "free": {
+        const lv = args[0] ? this.genLValue(args[0]) : null;
+        if (!lv) return "0";
+        if (this.sema.settings.allocator === "custom" && this.sema.settings.freeFn) return `({ nf_${this.sema.settings.freeFn}(${lv}); ${lv} = NULL; (void)0; })`;
+        return `n_raw_release(&${lv})`;
+      }
+      case "raw_alloc":
+        return `n_raw_sys_new(${this.coerce(args[0], "i64")})`;
+      case "raw_free": {
+        const lv = args[0] ? this.genLValue(args[0]) : null;
+        return lv ? `({ n_raw_sys_release(&${lv}); (void)0; })` : "0";
+      }
+      case "std.mem.live_bytes":
+        return "n_mem_live_bytes()";
+      case "std.mem.live_objects":
+        return "n_mem_live_objects()";
+      case "print":
+      case "println":
+      case "std.io.print":
+      case "std.io.println":
+        return this.printCall(args);
+      case "input":
+      case "std.io.input":
+        return "n_read_line()";
+      case "len": {
+        const a = arg(0);
+        if (!a) return "0";
+        const t = this.exprTy(a);
+        const code = this.genExpr(a);
+        if (t === "cstr") return `((int64_t)strlen(${code}))`;
+        return `((int64_t)(${code})->len)`;
+      }
+      case "str": {
+        const a = arg(0);
+        if (!a) return 'n_str_lit("")';
+        return this.toStringCode(a);
+      }
+      case "int": {
+        const a = arg(0);
+        if (!a) return "0";
+        const t = this.exprTy(a);
+        const code = this.genExpr(a);
+        if (t === "str") return `n_parse_i64(${code})`;
+        if (t === "cstr") return `n_parse_i64(n_str_from_cstr(${code}))`;
+        return `((int64_t)(${code}))`;
+      }
+      case "float": {
+        const a = arg(0);
+        if (!a) return "0.0";
+        const t = this.exprTy(a);
+        const code = this.genExpr(a);
+        if (t === "str") return `n_parse_f64(${code})`;
+        if (t === "cstr") return `n_parse_f64(n_str_from_cstr(${code}))`;
+        return `((double)(${code}))`;
+      }
+      case "assert": {
+        const cond = arg(0);
+        if (!cond) return "0";
+        const condCode = this.coerce(cond, "bool");
+        const msg = arg(1) ? this.genExpr(arg(1)) : "NULL";
+        const file = cStr(e.loc.file ?? this.cur?.file ?? this.opts.file ?? "<input>");
+        return `({ if (!(${condCode})) n_assert_fail(${file}, ${e.loc.line}, ${msg}); })`;
+      }
+      case "std.fs.read":
+        return `n_fs_read(${this.coerce(args[0], "str")})`;
+      case "std.fs.write":
+        return `n_fs_write(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.fs.exists":
+        return `n_fs_exists(${this.coerce(args[0], "str")})`;
+      case "std.cli.args":
+        return "n_args()";
+      case "std.env.get":
+        return `n_env_get(${this.coerce(args[0], "str")})`;
+      case "std.time.now_ms":
+        return "n_now_ms()";
+      case "std.time.sleep":
+        return `n_sleep_ms(${this.coerce(args[0], "i64")})`;
+      case "std.random.next":
+        return "n_random_next()";
+      case "std.math.sqrt":
+        return `sqrt((double)(${this.coerce(args[0], "f64")}))`;
+      case "std.math.floor":
+        return `floor((double)(${this.coerce(args[0], "f64")}))`;
+      case "std.math.ceil":
+        return `ceil((double)(${this.coerce(args[0], "f64")}))`;
+      case "std.math.sin":
+        return `sin((double)(${this.coerce(args[0], "f64")}))`;
+      case "std.math.cos":
+        return `cos((double)(${this.coerce(args[0], "f64")}))`;
+      case "std.math.pow":
+        return `pow((double)(${this.coerce(args[0], "f64")}), (double)(${this.coerce(args[1], "f64")}))`;
+      case "std.json.encode_str":
+        return `n_json_encode_str(${this.coerce(args[0], "str")})`;
+      case "std.json.encode_i64":
+        return `n_json_encode_i64(${this.coerce(args[0], "i64")})`;
+      case "std.json.encode_f64":
+        return `n_json_encode_f64(${this.coerce(args[0], "f64")})`;
+      case "std.json.encode_bool":
+        return `n_json_encode_bool(${this.coerce(args[0], "bool")})`;
+      case "std.json.object":
+        return `n_json_object(${this.coerce(args[0], "[str]")}, ${this.coerce(args[1], "[str]")})`;
+      case "std.json.array":
+        return `n_json_array(${this.coerce(args[0], "[str]")})`;
+      case "std.json.has":
+        return `n_json_has(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.json.get_str":
+        return `n_json_get_str(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.json.get_raw":
+        return `n_json_get_raw(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.json.get_i64":
+        return `n_json_get_i64(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.json.get_f64":
+        return `n_json_get_f64(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.json.get_bool":
+        return `n_json_get_bool(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.json.keys":
+        return `n_json_keys(${this.coerce(args[0], "str")})`;
+      case "std.regex.is_match":
+        return `n_regex_is_match(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.regex.find":
+        return `n_regex_find(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.regex.replace":
+        return `n_regex_replace(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")}, ${this.coerce(args[2], "str")})`;
+      case "std.http.get":
+        return `n_http_get(${this.coerce(args[0], "str")})`;
+      case "std.http.post":
+        return `n_http_post(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.math.abs": {
+        const t = this.exprTy(args[0]);
+        const code = this.genExpr(args[0]);
+        return t === "f64" ? `fabs((double)(${code}))` : `n_iabs((int64_t)(${code}))`;
+      }
+      case "std.math.min":
+      case "std.math.max": {
+        const t0 = this.exprTy(args[0]);
+        const t1 = this.exprTy(args[1]);
+        const a = this.genExpr(args[0]);
+        const b = this.genExpr(args[1]);
+        if (t0 === "f64" || t1 === "f64") {
+          return `${name === "std.math.min" ? "fmin" : "fmax"}((double)(${a}), (double)(${b}))`;
+        }
+        return `${name === "std.math.min" ? "n_imin" : "n_imax"}((int64_t)(${a}), (int64_t)(${b}))`;
+      }
+      default:
+        void firstTy;
+        return "0";
+    }
+  }
+};
+function generateC(program, sema, opts = {}) {
+  return new CGen(program, sema, opts).run();
+}
+
+// compiler/src/codegen_wasm.ts
+var I32 = 127;
+var I64 = 126;
+var F64 = 124;
+var IMP_PRINT_I64 = 0;
+var IMP_PRINT_F64 = 1;
+var IMP_PRINT_BOOL = 2;
+var IMP_PRINT_STR = 3;
+var IMP_PRINT_NL = 4;
+var IMP_PRINT_SPACE = 5;
+var NUM_IMPORTS = 6;
+var DATA_START = 1024;
+function uleb(n) {
+  let v = BigInt(n);
+  const out = [];
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v !== 0n) b |= 128;
+    out.push(b);
+  } while (v !== 0n);
+  return out;
+}
+function sleb(n) {
+  const out = [];
+  let v = n;
+  let more = true;
+  while (more) {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v === 0n && (b & 64) === 0 || v === -1n && (b & 64) !== 0) more = false;
+    else b |= 128;
+    out.push(b);
+  }
+  return out;
+}
+function f64Bytes(v) {
+  const buf = new ArrayBuffer(8);
+  new DataView(buf).setFloat64(0, v, true);
+  return [...new Uint8Array(buf)];
+}
+function section(id, content) {
+  return [id, ...uleb(content.length), ...content];
+}
+function vec(items) {
+  const out = [...uleb(items.length)];
+  for (const it of items) out.push(...it);
+  return out;
+}
+function nameBytes(s) {
+  const b = [...new TextEncoder().encode(s)];
+  return [...uleb(b.length), ...b];
+}
+var WasmGen = class {
+  constructor(program, sema, opts = {}) {
+    this.program = program;
+    this.sema = sema;
+    this.opts = opts;
+    this.curFile = opts.file ?? "<input>";
+  }
+  diags = [];
+  types = [];
+  typeMap = /* @__PURE__ */ new Map();
+  fnIdx = /* @__PURE__ */ new Map();
+  funcs = [];
+  strings = /* @__PURE__ */ new Map();
+  dataBytes = [];
+  nextAddr = DATA_START;
+  importedTypes = [];
+  code = [];
+  locals = [];
+  scopes = [];
+  ctrl = [];
+  retTy = "void";
+  paramCount = 0;
+  scratch = -1;
+  curName = "";
+  curFile;
+  unsupported(loc, what) {
+    this.diags.push(diag("E090", `${what} is not supported in the browser playground.`, loc, "Run this program with the native compiler: `noctis run file.noct`.", "type"));
+  }
+  tyIdx(params, result) {
+    const key = params.join(",") + "->" + result.join(",");
+    const found = this.typeMap.get(key);
+    if (found !== void 0) return found;
+    const idx = this.types.length;
+    this.types.push({ params, result });
+    this.typeMap.set(key, idx);
+    return idx;
+  }
+  valtype(t) {
+    if (t === "i64") return I64;
+    if (t === "f64") return F64;
+    if (t === "bool" || t === "str" || t === "cstr") return I32;
+    if (this.sema.enums.has(t)) return I64;
+    return null;
+  }
+  run() {
+    this.importedTypes = [
+      this.tyIdx([I64], []),
+      this.tyIdx([F64], []),
+      this.tyIdx([I32], []),
+      this.tyIdx([I32, I32], []),
+      this.tyIdx([], []),
+      this.tyIdx([], [])
+    ];
+    for (const d of this.program.decls) {
+      if (d.kind === "class" || d.kind === "struct") {
+        this.unsupported(d.loc, `A ${d.kind}`);
+      }
+    }
+    for (const fn of this.sema.funcs.values()) {
+      const d = fn.decl;
+      if (d.isExtern) {
+        this.unsupported(d.loc, `The C function \`${d.name}\``);
+        continue;
+      }
+      const paramVts = [];
+      let ok = true;
+      fn.params.forEach((p, i) => {
+        const vt = this.valtype(p);
+        if (vt === null) {
+          this.unsupported(d.params[i]?.loc ?? d.loc, `The type \`${p}\` in \`${d.name}\``);
+          ok = false;
+        } else paramVts.push(vt);
+      });
+      let resVts = [];
+      if (fn.returnType !== "void") {
+        const vt = this.valtype(fn.returnType);
+        if (vt === null) {
+          this.unsupported(d.loc, `The return type \`${fn.returnType}\` of \`${d.name}\``);
+          ok = false;
+        } else resVts = [vt];
+      }
+      if (!ok) continue;
+      if (d.name === "main" && d.params.length > 0) {
+        this.unsupported(d.loc, "A `main` function with parameters");
+        continue;
+      }
+      const typeIdx = this.tyIdx(paramVts, resVts);
+      this.fnIdx.set(d.name, NUM_IMPORTS + this.funcs.length);
+      this.funcs.push({ fn, typeIdx });
+    }
+    const bodies = this.funcs.map(({ fn, typeIdx }) => this.genFunc(fn, typeIdx));
+    let mainIndex;
+    const mainFn = this.sema.funcs.get("main");
+    if (mainFn) mainIndex = this.fnIdx.get("main");
+    if (this.diags.length === 0 && mainIndex === void 0) {
+      this.diags.push(diag("E090", "The browser playground needs a `main` function.", { line: 1, col: 1, endCol: 1, file: this.curFile }, "Add `main { ... }` to the program.", "type"));
+    }
+    const wasm = this.assemble(bodies, mainIndex);
+    return { wasm, diagnostics: this.diags };
+  }
+  assemble(bodies, mainIndex) {
+    const out = [0, 97, 115, 109, 1, 0, 0, 0];
+    out.push(...section(1, vec(this.types.map((t) => [96, ...vec(t.params.map((p) => [p])), ...vec(t.result.map((r) => [r]))]))));
+    const importNames = ["print_i64", "print_f64", "print_bool", "print_str", "print_nl", "print_space"];
+    out.push(...section(2, vec(importNames.map((n, i) => [...nameBytes("env"), ...nameBytes(n), 0, ...uleb(this.importedTypes[i])]))));
+    out.push(...section(3, vec(bodies.map((b) => uleb(b.typeIdx)))));
+    const endAddr = DATA_START + this.dataBytes.length;
+    const pages = Math.max(1, Math.ceil(endAddr / 65536));
+    out.push(...section(5, vec([[0, ...uleb(pages)]])));
+    const exports = [[...nameBytes("memory"), 2, ...uleb(0)]];
+    if (mainIndex !== void 0) exports.push([...nameBytes("main"), 0, ...uleb(mainIndex)]);
+    out.push(...section(7, vec(exports)));
+    out.push(...section(10, vec(bodies.map((b) => {
+      const localDecls = [];
+      for (const vt of b.locals) localDecls.push([1, vt]);
+      const bodyBytes = [...vec(localDecls), ...b.code, 11];
+      return [...uleb(bodyBytes.length), ...bodyBytes];
+    }))));
+    if (this.dataBytes.length > 0) {
+      out.push(...section(11, vec([[
+        0,
+        65,
+        ...sleb(BigInt(DATA_START)),
+        11,
+        ...uleb(this.dataBytes.length),
+        ...this.dataBytes
+      ]])));
+    }
+    return new Uint8Array(out);
+  }
+  // ---------- function body ----------
+  genFunc(fn, typeIdx) {
+    this.code = [];
+    this.locals = [];
+    this.scopes = [/* @__PURE__ */ new Map()];
+    this.ctrl = [];
+    this.retTy = fn.returnType;
+    this.curName = fn.name;
+    this.paramCount = fn.decl.params.length;
+    this.scratch = -1;
+    fn.decl.params.forEach((p, i) => {
+      const ty = fn.params[i] ?? "i64";
+      this.scopes[0].set(p.name, { idx: i, ty });
+    });
+    this.genStmts(fn.decl.body.stmts);
+    if (this.retTy !== "void") this.zero(this.retTy);
+    return { typeIdx, locals: this.locals, code: this.code };
+  }
+  newLocal(ty) {
+    const vt = this.valtype(ty) ?? I64;
+    this.locals.push(vt);
+    return this.paramCount + this.locals.length - 1;
+  }
+  getScratch() {
+    if (this.scratch < 0) this.scratch = this.newLocal("bool");
+    return this.scratch;
+  }
+  i32c(v) {
+    this.code.push(65, ...sleb(BigInt(v)));
+  }
+  i64c(v) {
+    this.code.push(66, ...sleb(v));
+  }
+  localGet(idx) {
+    this.code.push(32, ...uleb(idx));
+  }
+  localSet(idx) {
+    this.code.push(33, ...uleb(idx));
+  }
+  call(idx) {
+    this.code.push(16, ...uleb(idx));
+  }
+  br(depth) {
+    this.code.push(12, ...uleb(depth));
+  }
+  brIf(depth) {
+    this.code.push(13, ...uleb(depth));
+  }
+  zero(ty) {
+    if (ty === "f64") this.code.push(68, ...f64Bytes(0));
+    else if (ty === "bool" || ty === "str" || ty === "cstr") this.i32c(0);
+    else this.i64c(0n);
+  }
+  pushScope() {
+    this.scopes.push(/* @__PURE__ */ new Map());
+  }
+  popScope() {
+    this.scopes.pop();
+  }
+  lookup(name) {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const v = this.scopes[i].get(name);
+      if (v) return v;
+    }
+    return void 0;
+  }
+  exprTy(e) {
+    return this.sema.exprTy.get(e) ?? UNKNOWN;
+  }
+  depthTo(kind) {
+    for (let i = this.ctrl.length - 1; i >= 0; i--) {
+      if (this.ctrl[i] === kind) return this.ctrl.length - 1 - i;
+    }
+    return -1;
+  }
+  genStmts(stmts) {
+    for (const s of stmts) this.genStmt(s);
+  }
+  genStmt(s) {
+    switch (s.kind) {
+      case "let": {
+        let ty = s.ty ?? (s.value ? this.exprTy(s.value) : "i64");
+        if (ty === "void") return;
+        if (ty === UNKNOWN) ty = "i64";
+        if (this.valtype(ty) === null) {
+          this.unsupported(s.loc, `A variable of type \`${ty}\``);
+          return;
+        }
+        if (s.value) this.genCoerced(s.value, ty);
+        else this.zero(ty);
+        const idx = this.newLocal(ty);
+        this.localSet(idx);
+        this.scopes[this.scopes.length - 1].set(s.name, { idx, ty });
+        return;
+      }
+      case "assign": {
+        if (s.target.kind !== "ident") {
+          this.unsupported(s.loc, "This kind of assignment");
+          return;
+        }
+        const v = this.lookup(s.target.name);
+        if (!v) {
+          this.unsupported(s.loc, "This assignment");
+          return;
+        }
+        if (s.op === "=") {
+          this.genCoerced(s.value, v.ty);
+          this.localSet(v.idx);
+          return;
+        }
+        if (v.ty === "str") {
+          this.unsupported(s.loc, "Joining text with `+=`");
+          return;
+        }
+        this.localGet(v.idx);
+        this.genCoerced(s.value, v.ty);
+        const ch = s.op[0];
+        if (v.ty === "f64") {
+          const op = ch === "+" ? 160 : ch === "-" ? 161 : ch === "*" ? 162 : 163;
+          this.code.push(op);
+        } else {
+          if (ch === "%") this.unsupported(s.loc, "`%=` in the browser playground");
+          const op = ch === "+" ? 124 : ch === "-" ? 125 : ch === "*" ? 126 : 127;
+          this.code.push(op);
+        }
+        this.localSet(v.idx);
+        return;
+      }
+      case "expr": {
+        const ty = this.exprTy(s.expr);
+        this.genExpr(s.expr);
+        if (ty !== "void") this.code.push(26);
+        return;
+      }
+      case "return": {
+        if (s.value && this.retTy !== "void") this.genCoerced(s.value, this.retTy);
+        else if (s.value) {
+          this.genExpr(s.value);
+          this.code.push(26);
+        }
+        this.code.push(15);
+        return;
+      }
+      case "if": {
+        this.genCoerced(s.cond, "bool");
+        this.code.push(4, 64);
+        this.ctrl.push("if");
+        this.pushScope();
+        this.genStmts(s.then.stmts);
+        this.popScope();
+        if (s.else) {
+          this.code.push(5);
+          if (s.else.kind === "block") {
+            this.pushScope();
+            this.genStmts(s.else.stmts);
+            this.popScope();
+          } else {
+            this.genStmt(s.else);
+          }
+        }
+        this.code.push(11);
+        this.ctrl.pop();
+        return;
+      }
+      case "while": {
+        this.code.push(2, 64);
+        this.ctrl.push("breakBlock");
+        this.code.push(3, 64);
+        this.ctrl.push("continueLoop");
+        this.genCoerced(s.cond, "bool");
+        this.code.push(69);
+        this.brIf(this.depthTo("breakBlock"));
+        this.pushScope();
+        this.genStmts(s.body.stmts);
+        this.popScope();
+        this.br(this.depthTo("continueLoop"));
+        this.code.push(11);
+        this.ctrl.pop();
+        this.code.push(11);
+        this.ctrl.pop();
+        return;
+      }
+      case "forRange": {
+        const idx = this.newLocal("i64");
+        const endL = this.newLocal("i64");
+        this.genCoerced(s.start, "i64");
+        this.localSet(idx);
+        this.genCoerced(s.end, "i64");
+        this.localSet(endL);
+        this.code.push(2, 64);
+        this.ctrl.push("breakBlock");
+        this.code.push(3, 64);
+        this.ctrl.push("continueLoop");
+        this.localGet(idx);
+        this.localGet(endL);
+        this.code.push(83);
+        this.code.push(69);
+        this.brIf(this.depthTo("breakBlock"));
+        this.pushScope();
+        this.scopes[this.scopes.length - 1].set(s.varName, { idx, ty: "i64" });
+        this.genStmts(s.body.stmts);
+        this.popScope();
+        this.localGet(idx);
+        this.i64c(1n);
+        this.code.push(124);
+        this.localSet(idx);
+        this.br(this.depthTo("continueLoop"));
+        this.code.push(11);
+        this.ctrl.pop();
+        this.code.push(11);
+        this.ctrl.pop();
+        return;
+      }
+      case "forEach":
+        this.unsupported(s.loc, "A `for ... in` loop over a list");
+        return;
+      case "break": {
+        const d = this.depthTo("breakBlock");
+        if (d < 0) this.unsupported(s.loc, "`break` outside a loop");
+        else this.br(d);
+        return;
+      }
+      case "continue": {
+        const d = this.depthTo("continueLoop");
+        if (d < 0) this.unsupported(s.loc, "`continue` outside a loop");
+        else this.br(d);
+        return;
+      }
+      case "fail": {
+        this.code.push(0);
+        return;
+      }
+      case "block": {
+        this.pushScope();
+        this.genStmts(s.body.stmts);
+        this.popScope();
+        return;
+      }
+    }
+  }
+  genCoerced(e, expected) {
+    const actual = this.exprTy(e);
+    if (expected === "f64" && actual === "i64") {
+      this.genExpr(e);
+      this.code.push(185);
+      return;
+    }
+    if (expected === "i64" && actual === "enum") {
+      this.genExpr(e);
+      return;
+    }
+    if (expected === "void") {
+      this.genExpr(e);
+      if (actual !== "void") this.code.push(26);
+      return;
+    }
+    if (expected === "f64" && actual === UNKNOWN) {
+      this.genExpr(e);
+      return;
+    }
+    this.genExpr(e);
+  }
+  intern(s) {
+    const existing = this.strings.get(s);
+    if (existing) return existing;
+    const bytes = [...new TextEncoder().encode(s)];
+    this.nextAddr = this.nextAddr + 3 & ~3;
+    const addr = this.nextAddr;
+    while (this.dataBytes.length < addr - DATA_START) this.dataBytes.push(0);
+    this.dataBytes.push(bytes.length & 255, bytes.length >> 8 & 255, bytes.length >> 16 & 255, bytes.length >> 24 & 255);
+    this.dataBytes.push(...bytes);
+    this.nextAddr = addr + 4 + bytes.length;
+    const entry = { addr, len: bytes.length };
+    this.strings.set(s, entry);
+    return entry;
+  }
+  genExpr(e) {
+    switch (e.kind) {
+      case "int": {
+        const raw = e.value.replace(/_/g, "");
+        let v;
+        try {
+          v = BigInt.asIntN(64, raw.startsWith("0x") || raw.startsWith("0X") ? BigInt(raw) : BigInt(raw));
+        } catch {
+          v = 0n;
+        }
+        this.i64c(v);
+        return;
+      }
+      case "float":
+        this.code.push(68, ...f64Bytes(Number(e.value.replace(/_/g, "")) || 0));
+        return;
+      case "bool":
+        this.i32c(e.value ? 1 : 0);
+        return;
+      case "str": {
+        const s = this.intern(e.value);
+        this.i32c(s.addr);
+        return;
+      }
+      case "ident": {
+        const res = this.sema.identRes.get(e);
+        const v = this.lookup(e.name);
+        if (v) {
+          this.localGet(v.idx);
+          return;
+        }
+        if (res?.kind === "local") {
+          this.zero(res.ty);
+          return;
+        }
+        this.unsupported(e.loc, `The name \`${e.name}\``);
+        this.zero(this.exprTy(e));
+        return;
+      }
+      case "member": {
+        const res = this.sema.memberRes.get(e);
+        if (res?.kind === "enumVariant") {
+          this.i64c(BigInt(res.index));
+          return;
+        }
+        this.unsupported(e.loc, "Field access or member names");
+        this.zero(this.exprTy(e));
+        return;
+      }
+      case "index":
+        this.unsupported(e.loc, "Indexing");
+        this.zero(this.exprTy(e));
+        return;
+      case "structInit":
+        this.unsupported(e.loc, "A struct literal");
+        this.zero(this.exprTy(e));
+        return;
+      case "array":
+        this.unsupported(e.loc, "A list literal");
+        this.zero(this.exprTy(e));
+        return;
+      case "unary": {
+        if (e.op === "mut" || e.op === "move") {
+          this.genExpr(e.expr);
+          return;
+        }
+        if (e.op === "!") {
+          this.genExpr(e.expr);
+          this.code.push(69);
+          return;
+        }
+        const t = this.exprTy(e);
+        if (t === "f64") {
+          this.genExpr(e.expr);
+          this.code.push(154);
+          return;
+        }
+        this.i64c(0n);
+        this.genExpr(e.expr);
+        this.code.push(125);
+        return;
+      }
+      case "binary":
+        this.genBinary(e);
+        return;
+      case "call":
+        this.genCall(e);
+        return;
+    }
+  }
+  genBinary(e) {
+    const op = e.op;
+    const lt = this.exprTy(e.left);
+    const rt = this.exprTy(e.right);
+    const resultTy = this.exprTy(e);
+    if (op === "&&" || op === "||") {
+      this.genCoerced(e.left, "bool");
+      this.code.push(4, I32);
+      if (op === "&&") {
+        this.genCoerced(e.right, "bool");
+        this.code.push(5);
+        this.i32c(0);
+      } else {
+        this.i32c(1);
+        this.code.push(5);
+        this.genCoerced(e.right, "bool");
+      }
+      this.code.push(11);
+      return;
+    }
+    if (op === "+" && resultTy === "str") {
+      this.unsupported(e.loc, "Joining text with `+`");
+      this.i32c(0);
+      return;
+    }
+    if (op === "==" || op === "!=") {
+      if (lt === "str" || rt === "str") {
+        this.unsupported(e.loc, "Comparing text");
+        this.i32c(0);
+        return;
+      }
+      if (lt === "bool" || rt === "bool") {
+        this.genCoerced(e.left, "bool");
+        this.genCoerced(e.right, "bool");
+        this.code.push(op === "==" ? 70 : 71);
+        return;
+      }
+      const useF2 = lt === "f64" || rt === "f64";
+      this.genCoerced(e.left, useF2 ? "f64" : "i64");
+      this.genCoerced(e.right, useF2 ? "f64" : "i64");
+      if (useF2) this.code.push(op === "==" ? 97 : 98);
+      else this.code.push(op === "==" ? 81 : 82);
+      return;
+    }
+    if (["<", "<=", ">", ">="].includes(op)) {
+      const useF2 = lt === "f64" || rt === "f64";
+      this.genCoerced(e.left, useF2 ? "f64" : "i64");
+      this.genCoerced(e.right, useF2 ? "f64" : "i64");
+      if (useF2) {
+        this.code.push(op === "<" ? 99 : op === ">" ? 100 : op === "<=" ? 101 : 102);
+      } else {
+        this.code.push(op === "<" ? 83 : op === ">" ? 85 : op === "<=" ? 87 : 89);
+      }
+      return;
+    }
+    const useF = resultTy === "f64";
+    if (op === "%" && useF) {
+      this.unsupported(e.loc, "`%` on a float");
+      this.i64c(0n);
+      return;
+    }
+    this.genCoerced(e.left, useF ? "f64" : "i64");
+    this.genCoerced(e.right, useF ? "f64" : "i64");
+    if (useF) {
+      this.code.push(op === "+" ? 160 : op === "-" ? 161 : op === "*" ? 162 : 163);
+    } else {
+      this.code.push(op === "+" ? 124 : op === "-" ? 125 : op === "*" ? 126 : op === "/" ? 127 : 129);
+    }
+  }
+  genPrint(args) {
+    args.forEach((a, i) => {
+      if (i > 0) this.call(IMP_PRINT_SPACE);
+      this.printValue(a);
+    });
+    this.call(IMP_PRINT_NL);
+  }
+  printValue(a) {
+    if (a.kind === "unary" && (a.op === "mut" || a.op === "move")) {
+      this.printValue(a.expr);
+      return;
+    }
+    const t = this.exprTy(a);
+    if (t === "i64" || t !== "void" && this.sema.enums.has(t)) {
+      this.genExpr(a);
+      this.call(IMP_PRINT_I64);
+      return;
+    }
+    if (t === "f64") {
+      this.genExpr(a);
+      this.call(IMP_PRINT_F64);
+      return;
+    }
+    if (t === "bool") {
+      this.genExpr(a);
+      this.call(IMP_PRINT_BOOL);
+      return;
+    }
+    if (t === "str") {
+      if (a.kind === "str") {
+        const s = this.intern(a.value);
+        this.i32c(s.addr + 4);
+        this.i32c(s.len);
+        this.call(IMP_PRINT_STR);
+        return;
+      }
+      const sc = this.getScratch();
+      this.genExpr(a);
+      this.localSet(sc);
+      this.localGet(sc);
+      this.i32c(4);
+      this.code.push(106);
+      this.localGet(sc);
+      this.code.push(40, 2, 0);
+      this.call(IMP_PRINT_STR);
+      return;
+    }
+    this.unsupported(a.loc, `Printing a value of type \`${t}\``);
+    this.zero(t);
+  }
+  genCall(e) {
+    const res = this.sema.callRes.get(e);
+    if (!res) {
+      this.zero(this.exprTy(e));
+      return;
+    }
+    if (res.kind === "builtin") {
+      if (["print", "println", "std.io.print", "std.io.println"].includes(res.name)) {
+        this.genPrint(e.args);
+        return;
+      }
+      this.unsupported(e.loc, `The built-in \`${res.name}\``);
+      this.zero(this.exprTy(e));
+      return;
+    }
+    if (res.kind === "func") {
+      const fn = this.sema.funcs.get(res.name);
+      const idx = this.fnIdx.get(res.name);
+      if (!fn || idx === void 0) {
+        this.unsupported(e.loc, `The function \`${res.name}\``);
+        this.zero(this.exprTy(e));
+        return;
+      }
+      for (let i = 0; i < fn.params.length; i++) {
+        const p = fn.params[i];
+        const a = e.args[i];
+        if (!a) {
+          this.zero(p);
+          continue;
+        }
+        if (this.valtype(p) === null) {
+          this.unsupported(a.loc, `A value of type \`${p}\``);
+          continue;
+        }
+        this.genCoerced(a, p);
+      }
+      this.call(idx);
+      return;
+    }
+    this.unsupported(e.loc, "Methods, constructors, lists, and standard library calls other than print");
+    this.zero(this.exprTy(e));
+  }
+};
+function generateWasm(program, sema, opts = {}) {
+  return new WasmGen(program, sema, opts).run();
+}
+
+// compiler/src/brand.ts
+var LANGUAGE = "Noctis";
+var VERSION = "0.1.0";
+var EDITION = "2027";
+var FILE_EXT = ".noct";
+var CLI_NAME = "noctis";
+
+// compiler/src/index.ts
+function hasErrors(diags) {
+  return diags.some((d) => d.severity === "error");
+}
+function compile(source, options = {}) {
+  const target = options.target ?? "check";
+  const file = options.file ?? "<input>";
+  const parsed = parse(source, file);
+  if (hasErrors(parsed.diagnostics)) {
+    return { ok: false, diagnostics: parsed.diagnostics };
+  }
+  const sema = analyze(parsed.program, { lint: options.lint });
+  let diagnostics = [...parsed.diagnostics, ...sema.diags];
+  if (hasErrors(diagnostics)) {
+    return { ok: false, diagnostics, sema };
+  }
+  if (target === "c" || options.testMode) {
+    const cgen = generateC(parsed.program, sema, { file, testMode: options.testMode });
+    diagnostics = [...diagnostics, ...cgen.diagnostics];
+    return { ok: !hasErrors(diagnostics), diagnostics, c: cgen.code, sema };
+  }
+  if (target === "wasm") {
+    const wgen = generateWasm(parsed.program, sema, { file });
+    diagnostics = [...diagnostics, ...wgen.diagnostics];
+    return { ok: !hasErrors(diagnostics), diagnostics, wasm: wgen.wasm, sema };
+  }
+  return { ok: true, diagnostics, sema };
+}
+export {
+  CLI_NAME,
+  EDITION,
+  FILE_EXT,
+  LANGUAGE,
+  Sema,
+  VERSION,
+  analyze,
+  compile,
+  generateC,
+  generateWasm,
+  parse
+};
