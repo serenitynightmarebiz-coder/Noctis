@@ -1,0 +1,101 @@
+# What Noctis 0.1 does not do yet
+
+Noctis 0.1.0 is a working base. This page states plainly what is missing, so
+you do not have to find out by trying. The full target design covers much
+more; the sections at the end say where each part is meant to land.
+
+## Language
+
+- No interfaces with default methods, traits or `impl`. The parser reports
+  E097/E098 for declarations it does not support.
+- No generics. `[T]` lists work for the built-in element types only.
+- No maps. Only lists are built in.
+- No namespaces.
+- Enums can be declared and are type checked, but you cannot create an enum
+  value yet.
+- `fail` stops the program with a message and exit code 1. There are no
+  recoverable error values.
+- Lists of struct values and lists of `void` are errors.
+- No structured concurrency or tasks.
+- No `requires`/`ensures` contracts and no proofs.
+- No editions beyond edition 2027. `noctis migrate` only prints a message.
+
+## Memory
+
+- One managed mode: a mark-sweep collector with a conservative scan of the C
+  stack plus exact roots for local values. The design's custom and manual
+  modes are future work.
+- No manual free, raw pointers or buffers, `unchecked` blocks, `defer`, arenas,
+  per-frame memory limits, pools, or custom allocators.
+- `NOCTIS_GC_STRESS=1` and `NOCTIS_GC_STATS=1` exist for testing and counting.
+- The default build uses gcc `-O0`. `--opt 2` works and is used for the
+  benchmarks, but the collector has not been tested at `-O2` on every program.
+- The collector is a simple stop-the-world mark-sweep. It does not shrink
+  pause times or free abandoned cycles.
+
+## Standard library
+
+Built in: printing, `input`, `len`, `int`, `float`, `str`, `assert`, `std.io`,
+`std.fs` (read, write, exists), `std.cli.args`, `std.env.get`,
+`std.time.now_ms`, `std.time.sleep`, `std.random.next`, `std.math` (sqrt,
+floor, ceil, sin, cos, pow, abs).
+
+Not built in: maps, JSON, HTTP client or server, dates, regex, SQLite, logging,
+paths, game helpers (Vec2/Vec3, input, audio, window, UI).
+
+## Interop and platforms
+
+- C interop works through `extern "C"`, `export fn`, `--link` and `--lib`.
+  C++ files can be linked with g++ but C++ linking is not covered by tests.
+- Blood compatibility is not implemented and not tested. No Blood program or
+  library was run against Noctis 0.1.
+- WebAssembly is a separate, limited backend: numbers, text values, `bool`,
+  control flow, functions and `print`. Classes, structs, lists and text joins
+  are not in it; code outside the subset reports E090 in the playground.
+- Linux x86-64 is the only tested platform. macOS and Windows are untested.
+- Android and iOS are not targets.
+
+## Tooling
+
+- `noctis debug`, `profile`, `tune`, `bind` and `lsp` are not implemented; they
+  say so and exit with code 2.
+- No packages, no package manager, no central registry.
+- No MCP server. The repo does include an agent skill file and `noctis doc`.
+- No VS Code or Zed extensions.
+- No hot reload for games.
+- `fmt` only trims whitespace.
+- The REPL does not keep variables between lines.
+- No runtime profiler, no debugger, no SIMD types, no automatic parallel
+  loops.
+
+## Website and docs
+
+- The site's playground covers the WebAssembly subset only.
+- The docs pages describe 0.1; features from the design are marked as future.
+- The site is rebuilt by hand; it is not deployed by CI on every commit.
+
+## Benchmarks
+
+- Measured against C only. Rust numbers are absent because `rustc` was not
+  installed on the build machine; nothing is estimated.
+- The four tasks are fib, sum, sieve and sieve_prealloc. Blood's larger tasks
+  (regex over a 50 MB log, JSON filter, float parsing, gzip, JPEG decode,
+  WebAssembly size) are not done yet.
+- No three-mode numbers yet, because only the builtin memory mode exists.
+
+## Where this goes next
+
+These are targets, not promises. A feature lands when it works and a real
+program runs it.
+
+- **0.2:** Noctis's own typed IR frontend that lowers through LLVM to machine
+  code, with the C backend kept as fallback. Edition pinning with stability
+  tests, bidirectional `noctis migrate`, wider compatibility, and as many
+  builtin features as fit in an experimental release.
+- **Later:** manual memory and `defer`/`unchecked`, custom collectors and
+  arenas, maps, generics, interfaces with default methods, error values, the
+  full standard library, structured concurrency, packages, debugger, profiler,
+  LSP, MCP server, Blood compatibility, Windows/macOS, mobile targets, games.
+
+The full target design is the project's design document. The implemented rules
+are in [spec.md](spec.md); every working feature is in [tour.md](tour.md).
