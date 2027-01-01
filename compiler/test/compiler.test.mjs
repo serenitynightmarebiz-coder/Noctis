@@ -174,6 +174,18 @@ test("fail stops the program with a non-zero exit code", () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("whole number division and modulo by zero stop with a clear message", () => {
+  const dir = tmp();
+  const div = runProgram(dir, "divzero.noct", `main {\n    let z = 0\n    print(10 / z)\n}\n`);
+  assert.notEqual(div.status, 0);
+  assert.match(div.stderr, /division by zero/);
+  assert.equal(div.stdout, "");
+  const mod = runProgram(dir, "modzero.noct", `main {\n    let z = 0\n    print(10 % z)\n}\n`);
+  assert.notEqual(mod.status, 0);
+  assert.match(mod.stderr, /modulo by zero/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("move hands a value over and old use is rejected", () => {
   const ok = compile(`fn take(move xs: [i64]) -> i64 { return xs.len() }\nmain {\n    let a: [i64] = [1, 2]\n    print(take(move a))\n}\n`);
   assert.equal(ok.ok, true, ok.diagnostics.map((d) => d.message).join("; "));

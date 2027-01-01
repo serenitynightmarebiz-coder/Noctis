@@ -274,6 +274,14 @@ static NStr *n_from_bool(bool v) { return n_str_lit(v ? "true" : "false"); }
 static int64_t n_parse_i64(NStr *s) { return strtoll(s ? s->data : "", NULL, 10); }
 static double n_parse_f64(NStr *s) { return strtod(s ? s->data : "", NULL); }
 static void n_fail_str(NStr *s) { n_fail(s ? s->data : "(no message)"); }
+static inline int64_t n_div_i64(int64_t a, int64_t b) {
+  if (b == 0) n_fail("division by zero");
+  return a / b;
+}
+static inline int64_t n_mod_i64(int64_t a, int64_t b) {
+  if (b == 0) n_fail("modulo by zero");
+  return a % b;
+}
 static void n_assert_fail(const char *file, int line, NStr *msg) {
   if (msg) fprintf(stderr, "noctis: assertion failed at %s:%d: %s\n", file, line, msg->data);
   else fprintf(stderr, "noctis: assertion failed at %s:%d\n", file, line);

@@ -1356,6 +1356,10 @@ class CGen {
       }
       return `((${l}) ${op} (${r}))`;
     }
+    if ((op === "/" || op === "%") && lt !== "f64" && rt !== "f64") {
+      const fn = op === "/" ? "n_div_i64" : "n_mod_i64";
+      return `${fn}((int64_t)(${l}), (int64_t)(${r}))`;
+    }
     const numeric = (lt === "f64" || rt === "f64");
     if (numeric) {
       l = `((double)(${l}))`;
