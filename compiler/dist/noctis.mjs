@@ -6952,20 +6952,1142 @@ function lowerToLlvm(mod, opts = {}) {
   return { ok: ctx.diags.length === 0, ll: out.join("\n"), diagnostics: ctx.diags };
 }
 
-// compiler/src/index.ts
+// compiler/src/migrate.ts
+var MIGRATE_EDITIONS = ["0.1", "0.2"];
+var OP_SUFFIX = {
+  "+": "add",
+  "-": "sub",
+  "*": "mul",
+  "/": "div",
+  "%": "mod",
+  "==": "eq",
+  "!=": "ne",
+  "<": "lt",
+  "<=": "le",
+  ">": "gt",
+  ">=": "ge"
+};
+var Source = class {
+  text;
+  starts = [0];
+  constructor(text) {
+    this.text = text;
+    for (let i = 0; i < text.length; i++) if (text[i] === "\n") this.starts.push(i + 1);
+  }
+  offset(line, col) {
+    const base = this.starts[line - 1] ?? 0;
+    return Math.min(this.text.length, base + Math.max(0, col - 1));
+  }
+  locStart(loc) {
+    return this.offset(loc.line, loc.col);
+  }
+  lineStart(pos) {
+    let i = pos;
+    while (i > 0 && this.text[i - 1] !== "\n") i--;
+    return i;
+  }
+  indentAt(pos) {
+    const ls = this.lineStart(pos);
+    const m = /^[ \t]*/.exec(this.text.slice(ls));
+    return m ? m[0] : "";
+  }
+  lineOf(pos) {
+    let lo = 0, hi = this.starts.length - 1;
+    while (lo < hi) {
+      const mid = lo + hi + 1 >> 1;
+      if (this.starts[mid] <= pos) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  }
+};
+function collapse(s) {
+  return s.replace(/\s+/g, " ").trim();
+}
+function clip(s, n = 140) {
+  const c = collapse(s);
+  return c.length > n ? c.slice(0, n - 3) + "..." : c;
+}
+function matchDelim(text, openPos, open, close) {
+  let depth = 0;
+  let i = openPos;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      i++;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return text.length - 1;
+}
+function skipTrivia(text, pos) {
+  let i = pos;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === " " || ch === "	" || ch === "\r" || ch === "\n") {
+      i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+function tokenEnd(text, pos) {
+  if (text[pos] === '"') {
+    let i2 = pos + 1;
+    while (i2 < text.length) {
+      if (text[i2] === "\\") {
+        i2 += 2;
+        continue;
+      }
+      if (text[i2] === '"') return i2 + 1;
+      i2++;
+    }
+    return text.length;
+  }
+  let i = pos;
+  while (i < text.length && /[A-Za-z0-9_.]/.test(text[i])) i++;
+  return i;
+}
+function exprStart(src, e) {
+  switch (e.kind) {
+    case "member":
+      return exprStart(src, e.object);
+    case "call":
+      return exprStart(src, e.callee);
+    case "index":
+      return exprStart(src, e.object);
+    case "binary":
+      return exprStart(src, e.left);
+    case "unary":
+      return src.locStart(e.loc);
+    case "structInit":
+      return src.locStart(e.nameLoc);
+    case "array":
+      return src.locStart(e.loc);
+    default:
+      return src.locStart(e.loc);
+  }
+}
+function exprEnd(src, e) {
+  const text = src.text;
+  switch (e.kind) {
+    case "int":
+    case "float":
+    case "bool":
+      return tokenEnd(text, src.locStart(e.loc));
+    case "str": {
+      const start = src.locStart(e.loc);
+      return tokenEnd(text, start);
+    }
+    case "ident":
+      return src.locStart(e.loc) + e.name.length;
+    case "member":
+      return src.locStart(e.nameLoc) + e.name.length;
+    case "call": {
+      const openPos = src.locStart(e.loc);
+      return matchDelim(text, openPos, "(", ")") + 1;
+    }
+    case "index": {
+      const openPos = src.locStart(e.loc);
+      return matchDelim(text, openPos, "[", "]") + 1;
+    }
+    case "binary":
+      return exprEnd(src, e.right);
+    case "unary":
+      return exprEnd(src, e.expr);
+    case "structInit": {
+      const after = skipTrivia(text, src.locStart(e.nameLoc) + e.name.length);
+      const close = matchDelim(text, after, "{", "}");
+      return close + 1;
+    }
+    case "array": {
+      const openPos = src.locStart(e.loc);
+      return matchDelim(text, openPos, "[", "]") + 1;
+    }
+  }
+}
+function applyEdits(text, edits) {
+  if (edits.length === 0) return text;
+  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = "";
+  let pos = 0;
+  for (const e of sorted) {
+    if (e.start < pos) continue;
+    out += text.slice(pos, e.start) + e.text;
+    pos = e.end;
+  }
+  return out + text.slice(pos);
+}
 function hasErrors(diags) {
+  return diags.some((d) => d.severity === "error");
+}
+function walkExpr(e, fn) {
+  fn(e);
+  switch (e.kind) {
+    case "member":
+      walkExpr(e.object, fn);
+      break;
+    case "call":
+      walkExpr(e.callee, fn);
+      for (const a of e.args) walkExpr(a, fn);
+      break;
+    case "index":
+      walkExpr(e.object, fn);
+      walkExpr(e.index, fn);
+      break;
+    case "binary":
+      walkExpr(e.left, fn);
+      walkExpr(e.right, fn);
+      break;
+    case "unary":
+      walkExpr(e.expr, fn);
+      break;
+    case "structInit":
+      for (const f of e.fields) walkExpr(f.value, fn);
+      break;
+    case "array":
+      for (const it of e.items) walkExpr(it, fn);
+      break;
+    default:
+      break;
+  }
+}
+function walkStmt(s, fn, exprFn) {
+  fn(s);
+  switch (s.kind) {
+    case "let":
+      if (s.value) walkExpr(s.value, exprFn);
+      break;
+    case "assign":
+      walkExpr(s.target, exprFn);
+      walkExpr(s.value, exprFn);
+      break;
+    case "expr":
+      walkExpr(s.expr, exprFn);
+      break;
+    case "return":
+      if (s.value) walkExpr(s.value, exprFn);
+      break;
+    case "if":
+      walkExpr(s.cond, exprFn);
+      walkBlock(s.then, fn, exprFn);
+      if (s.else) {
+        if (s.else.kind === "block") walkBlock(s.else, fn, exprFn);
+        else walkStmt(s.else, fn, exprFn);
+      }
+      break;
+    case "while":
+      walkExpr(s.cond, exprFn);
+      walkBlock(s.body, fn, exprFn);
+      break;
+    case "forRange":
+      walkExpr(s.start, exprFn);
+      walkExpr(s.end, exprFn);
+      walkBlock(s.body, fn, exprFn);
+      break;
+    case "forEach":
+      walkExpr(s.iterable, exprFn);
+      walkBlock(s.body, fn, exprFn);
+      break;
+    case "fail":
+      if (s.value) walkExpr(s.value, exprFn);
+      break;
+    case "block":
+    case "unchecked":
+    case "arena":
+      walkBlock(s.body, fn, exprFn);
+      break;
+    case "defer":
+      walkStmt(s.stmt, fn, exprFn);
+      break;
+    default:
+      break;
+  }
+}
+function walkBlock(b, fn, exprFn) {
+  for (const s of b.stmts) walkStmt(s, fn, exprFn);
+}
+function analyzeFeatures(program, sema) {
+  const counts = /* @__PURE__ */ new Map();
+  const add = (name, n = 1) => {
+    counts.set(name, (counts.get(name) ?? 0) + n);
+  };
+  const builtins = /* @__PURE__ */ new Set();
+  const typeHasList = (t) => {
+    if (!t) return false;
+    if (tyIsList(t)) return true;
+    return t.includes("[");
+  };
+  const visitFunc = (d) => {
+    add("functions");
+    if (d.isMethod) add("methods");
+    for (const p of d.params) if (typeHasList(p.ty)) add("list types");
+    if (typeHasList(d.returnType)) add("list types");
+    if (d.fails.length > 0) add("named failures (fails header)");
+    const isOperator = d.name.startsWith("operator");
+    if (isOperator) add("operator overloads");
+    if (d.name === "new" && d.isMethod) add("constructors");
+    walkBlock(d.body, (st) => {
+      if (st.kind === "forEach") add("for-in loops");
+      if (st.kind === "fail") {
+        if (st.value && st.value.kind === "str") add("string failures (deprecated in edition 0.2)");
+        else if (st.value && st.value.kind === "ident") add("named failures (fail Name)");
+        else if (st.value) add("dynamic failures (fail <value>)");
+      }
+      if (st.kind === "defer") add("defer");
+      if (st.kind === "unchecked") add("unchecked blocks");
+      if (st.kind === "arena") add("arena blocks");
+      if (st.kind === "let" && typeHasList(st.ty)) add("list types");
+    }, (e) => {
+      if (e.kind === "binary" && e.op === "+" && sema.exprTy.get(e) === "str") add("text joins");
+      if (typeHasList(sema.exprTy.get(e))) add("list values");
+      if (e.kind === "call") {
+        const r = sema.callRes.get(e);
+        if (r?.kind === "builtin") builtins.add(r.name);
+        if (r?.kind === "strMethod") add("text methods");
+        if (r?.kind === "listMethod") add("list methods");
+        if (r?.kind === "method") add("method calls");
+      }
+      if (e.kind === "member" && sema.memberRes.get(e)?.kind === "prop") add("property reads");
+      if (e.kind === "structInit") add("struct values");
+    });
+  };
+  for (const d of program.decls) {
+    switch (d.kind) {
+      case "func":
+        visitFunc(d);
+        break;
+      case "struct": {
+        add("structs");
+        for (const m of d.methods) visitFunc(m);
+        for (const p of d.properties ?? []) {
+          add("properties");
+          if (p.hasGet) add("property get blocks");
+          if (p.setBody) add("property set blocks");
+          if (p.getBody) walkBlock(p.getBody, () => {
+          }, (e) => {
+            if (e.kind === "binary" && e.op === "+" && sema.exprTy.get(e) === "str") add("text joins");
+            if (e.kind === "call") {
+              const r = sema.callRes.get(e);
+              if (r?.kind === "builtin") builtins.add(r.name);
+            }
+          });
+          if (p.setBody) walkBlock(p.setBody, () => {
+          }, (e) => {
+            if (e.kind === "binary" && e.op === "+" && sema.exprTy.get(e) === "str") add("text joins");
+            if (e.kind === "call") {
+              const r = sema.callRes.get(e);
+              if (r?.kind === "builtin") builtins.add(r.name);
+            }
+          });
+          if (typeHasList(p.ty)) add("list types");
+        }
+        for (const f of d.fields) if (typeHasList(f.ty)) add("list types");
+        break;
+      }
+      case "class": {
+        add("classes");
+        for (const m of d.methods) visitFunc(m);
+        for (const p of d.properties ?? []) {
+          add("properties");
+          if (p.hasGet) add("property get blocks");
+          if (p.setBody) add("property set blocks");
+          if (p.getBody) walkBlock(p.getBody, () => {
+          }, (e) => {
+            if (e.kind === "binary" && e.op === "+" && sema.exprTy.get(e) === "str") add("text joins");
+            if (e.kind === "call") {
+              const r = sema.callRes.get(e);
+              if (r?.kind === "builtin") builtins.add(r.name);
+            }
+          });
+          if (p.setBody) walkBlock(p.setBody, () => {
+          }, (e) => {
+            if (e.kind === "binary" && e.op === "+" && sema.exprTy.get(e) === "str") add("text joins");
+            if (e.kind === "call") {
+              const r = sema.callRes.get(e);
+              if (r?.kind === "builtin") builtins.add(r.name);
+            }
+          });
+          if (typeHasList(p.ty)) add("list types");
+        }
+        for (const f of d.fields) if (typeHasList(f.ty)) add("list types");
+        break;
+      }
+      case "enum":
+        add("enums");
+        break;
+      case "test": {
+        add("tests");
+        walkBlock(d.body, (st) => {
+          if (st.kind === "fail") {
+            if (st.value && st.value.kind === "str") add("string failures (deprecated in edition 0.2)");
+            else if (st.value && st.value.kind === "ident") add("named failures (fail Name)");
+          }
+        }, (e) => {
+          if (e.kind === "call") {
+            const r = sema.callRes.get(e);
+            if (r?.kind === "builtin") builtins.add(r.name);
+          }
+        });
+        break;
+      }
+      case "settings":
+        add("settings blocks");
+        break;
+      case "edition":
+        break;
+      case "import":
+        add("imports");
+        break;
+      case "fileNeeds":
+        add("file effects (needs/fails)");
+        break;
+    }
+  }
+  const features = [];
+  const needs = "Noctis 0.1.0 (edition 0.1 and 0.2)";
+  for (const [name, count] of counts) features.push({ name, count, needs });
+  return { features, builtins: [...builtins].sort() };
+}
+function buildNameMaps(program) {
+  const propNames = /* @__PURE__ */ new Map();
+  const opNames = /* @__PURE__ */ new Map();
+  for (const d of program.decls) {
+    if (d.kind !== "struct" && d.kind !== "class") continue;
+    const used = /* @__PURE__ */ new Set();
+    for (const m of d.methods) if (!m.name.startsWith("operator")) used.add(m.name);
+    const unique = (base) => {
+      let name = base;
+      let n = 2;
+      while (used.has(name)) name = `${base}_${n++}`;
+      used.add(name);
+      return name;
+    };
+    for (const p of d.properties ?? []) {
+      propNames.set(`${d.name}.${p.name}`, {
+        get: p.hasGet ? unique(`get_${p.name}`) : null,
+        set: p.setBody ? unique(`set_${p.name}`) : null,
+        hasGet: !!p.hasGet,
+        hasSet: !!p.setBody
+      });
+    }
+    const ops = /* @__PURE__ */ new Map();
+    for (const m of d.methods) {
+      if (!m.name.startsWith("operator")) continue;
+      const op = m.name.slice("operator".length);
+      ops.set(op, unique(`op_${OP_SUFFIX[op] ?? "op"}`));
+    }
+    if (ops.size) opNames.set(d.name, ops);
+  }
+  return { propNames, opNames };
+}
+function loweredOperatorName(ctx, ty, op) {
+  let cur = ty;
+  const seen = /* @__PURE__ */ new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const m = ctx.opNames.get(cur);
+    if (m?.has(op)) return m.get(op);
+    const cls = ctx.sema.classes.get(cur);
+    cur = cls?.parent ?? null;
+  }
+  return null;
+}
+function isSimpleReceiver(text) {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(text.trim());
+}
+function findPropInfo(ctx, e) {
+  if (e.kind !== "member") return null;
+  const r = ctx.sema.memberRes.get(e);
+  if (!r || r.kind !== "prop") return null;
+  const info = ctx.propNames.get(`${r.owner}.${r.prop}`);
+  if (!info) return null;
+  return { owner: r.owner, prop: r.prop, ...info };
+}
+function renderExpr(ctx, e) {
+  const src = ctx.src;
+  const raw = src.text.slice(exprStart(src, e), exprEnd(src, e));
+  const line = src.lineOf(exprStart(src, e));
+  switch (e.kind) {
+    case "member": {
+      const prop = findPropInfo(ctx, e);
+      if (prop) {
+        if (!prop.get) {
+          return { text: raw, changed: false, cannot: { feature: `read of property \`${prop.prop}\``, help: "Add a get block before lowering, or change the read by hand." }, line };
+        }
+        const obj2 = renderExpr(ctx, e.object);
+        return { text: `${obj2.text}.${prop.get}()`, changed: true, line };
+      }
+      const obj = renderExpr(ctx, e.object);
+      if (!obj.changed) return { text: raw, changed: false, line };
+      return { text: `${obj.text}.${e.name}`, changed: true, line };
+    }
+    case "binary": {
+      const lt = ctx.sema.exprTy.get(e.left);
+      if (lt && (ctx.sema.structs.has(lt) || ctx.sema.classes.has(lt))) {
+        const method = loweredOperatorName(ctx, lt, e.op);
+        if (method) {
+          const l2 = renderExpr(ctx, e.left);
+          const r2 = renderExpr(ctx, e.right);
+          return { text: `${l2.text}.${method}(${r2.text})`, changed: true, line };
+        }
+      }
+      const l = renderExpr(ctx, e.left);
+      const r = renderExpr(ctx, e.right);
+      if (!l.changed && !r.changed) return { text: raw, changed: false, line };
+      return { text: `${l.text} ${e.op} ${r.text}`, changed: true, line };
+    }
+    case "call": {
+      const callee = renderExpr(ctx, e.callee);
+      const args = e.args.map((a) => renderExpr(ctx, a));
+      if (!callee.changed && args.every((a) => !a.changed)) return { text: raw, changed: false, line };
+      return { text: `${callee.text}(${args.map((a) => a.text).join(", ")})`, changed: true, line };
+    }
+    case "index": {
+      const obj = renderExpr(ctx, e.object);
+      const idx = renderExpr(ctx, e.index);
+      if (!obj.changed && !idx.changed) return { text: raw, changed: false, line };
+      return { text: `${obj.text}[${idx.text}]`, changed: true, line };
+    }
+    case "unary": {
+      const inner = renderExpr(ctx, e.expr);
+      if (!inner.changed) return { text: raw, changed: false, line };
+      const sep = e.op === "mut" || e.op === "move" ? " " : "";
+      return { text: `${e.op}${sep}${inner.text}`, changed: true, line };
+    }
+    case "structInit": {
+      const fields = e.fields.map((f) => ({ name: f.name, r: renderExpr(ctx, f.value) }));
+      if (fields.every((f) => !f.r.changed)) return { text: raw, changed: false, line };
+      return { text: `${e.name} { ${fields.map((f) => `${f.name}: ${f.r.text}`).join(", ")} }`, changed: true, line };
+    }
+    case "array": {
+      const items = e.items.map((it) => renderExpr(ctx, it));
+      if (items.every((it) => !it.changed)) return { text: raw, changed: false, line };
+      return { text: `[${items.map((it) => it.text).join(", ")}]`, changed: true, line };
+    }
+    default:
+      return { text: raw, changed: false, line };
+  }
+}
+function collectExprEdits(ctx, e) {
+  const src = ctx.src;
+  const start = exprStart(src, e);
+  const end = exprEnd(src, e);
+  const line = src.lineOf(start);
+  const raw = src.text.slice(start, end);
+  const push = (edit, r) => {
+    if (r.cannot) {
+      ctx.cannotLower.push({ line: r.line, feature: r.cannot.feature, help: r.cannot.help });
+      return;
+    }
+    ctx.edits.push(edit);
+  };
+  const propRead = findPropInfo(ctx, e);
+  if (propRead) {
+    const r = renderExpr(ctx, e);
+    if (!r.changed) {
+      if (r.cannot) ctx.cannotLower.push({ line: r.line, feature: r.cannot.feature, help: r.cannot.help });
+      return false;
+    }
+    push({ start, end, text: r.text, kind: `property read \`${propRead.prop}\` to \`${propRead.get}\` call` }, r);
+    return true;
+  }
+  if (e.kind === "binary") {
+    const lt = ctx.sema.exprTy.get(e.left);
+    if (lt && (ctx.sema.structs.has(lt) || ctx.sema.classes.has(lt)) && loweredOperatorName(ctx, lt, e.op)) {
+      const method = loweredOperatorName(ctx, lt, e.op);
+      const r = renderExpr(ctx, e);
+      ctx.edits.push({
+        start,
+        end,
+        text: r.text,
+        kind: `operator \`${e.op}\` to plain call \`${method}\``
+      });
+      return true;
+    }
+    let changed2 = false;
+    if (collectExprEdits(ctx, e.left)) changed2 = true;
+    if (collectExprEdits(ctx, e.right)) changed2 = true;
+    return changed2;
+  }
+  let changed = false;
+  switch (e.kind) {
+    case "call":
+      changed = collectExprEdits(ctx, e.callee) || changed;
+      for (const a of e.args) changed = collectExprEdits(ctx, a) || changed;
+      break;
+    case "index":
+      changed = collectExprEdits(ctx, e.object) || changed;
+      changed = collectExprEdits(ctx, e.index) || changed;
+      break;
+    case "unary":
+      changed = collectExprEdits(ctx, e.expr) || changed;
+      break;
+    case "structInit":
+      for (const f of e.fields) changed = collectExprEdits(ctx, f.value) || changed;
+      break;
+    case "array":
+      for (const it of e.items) changed = collectExprEdits(ctx, it) || changed;
+      break;
+    case "member":
+      changed = collectExprEdits(ctx, e.object) || changed;
+      break;
+    default:
+      break;
+  }
+  void raw;
+  return changed;
+}
+function addChange(ctx, kind, start, end, next, unsure) {
+  ctx.changes.push({
+    line: ctx.src.lineOf(start),
+    kind,
+    old: clip(ctx.src.text.slice(start, end)),
+    next: clip(next),
+    unsure
+  });
+}
+function withUnsureComment(ctx, start, replacement, reason) {
+  const indent = ctx.src.indentAt(start);
+  return `// migrate (unsure): ${reason}
+${indent}${replacement}`;
+}
+function collectStmtEdits(ctx, s) {
+  const src = ctx.src;
+  switch (s.kind) {
+    case "let":
+      if (s.value) collectExprEdits(ctx, s.value);
+      return;
+    case "assign": {
+      const prop = s.target.kind === "member" ? findPropInfo(ctx, s.target) : null;
+      if (prop && s.target.kind === "member") {
+        const start = exprStart(src, s.target);
+        const end = exprEnd(src, s.value);
+        const line = src.lineOf(start);
+        const objR = renderExpr(ctx, s.target.object);
+        const valR = renderExpr(ctx, s.value);
+        const objText = objR.text;
+        const valText = valR.text;
+        if (s.op === "=") {
+          if (!prop.set) {
+            ctx.cannotLower.push({
+              line,
+              feature: `assignment to property \`${prop.prop}\` with no set block`,
+              help: "Add a set block before lowering, or change the assignment by hand."
+            });
+            return;
+          }
+          const next2 = `${objText}.${prop.set}(${valText})`;
+          ctx.edits.push({ start, end, text: next2, kind: `property write \`${prop.prop}\` to \`${prop.set}\` call`, noted: true });
+          addChange(ctx, `property write \`${prop.prop}\` to \`${prop.set}\` call`, start, end, next2);
+          return;
+        }
+        if (!["+=", "-=", "*=", "/=", "%="].includes(s.op)) {
+          ctx.cannotLower.push({ line, feature: `property assignment with \`${s.op}\``, help: "Rewrite this assignment by hand." });
+          return;
+        }
+        if (!prop.get || !prop.set) {
+          ctx.cannotLower.push({
+            line,
+            feature: `compound assignment \`${s.op}\` on property \`${prop.prop}\``,
+            help: "Add both get and set blocks before lowering, or change the assignment by hand."
+          });
+          return;
+        }
+        const baseOp = s.op.slice(0, -1);
+        const next = `${objText}.${prop.set}(${objText}.${prop.get}() ${baseOp} ${valText})`;
+        let unsure;
+        if (!isSimpleReceiver(objText)) {
+          unsure = `the receiver \`${clip(objText, 40)}\` is evaluated twice after lowering \`${s.op}\` on a property; check for side effects`;
+          ctx.unsure.push({ line, reason: unsure });
+        }
+        const text = unsure ? withUnsureComment(ctx, start, next, unsure) : next;
+        ctx.edits.push({ start, end, text, kind: `property update \`${prop.prop}\` to \`${prop.get}\`/\`${prop.set}\` calls`, unsure, noted: true });
+        addChange(ctx, `property update \`${prop.prop}\` to \`${prop.get}\`/\`${prop.set}\` calls`, start, end, next, unsure);
+        return;
+      }
+      collectExprEdits(ctx, s.target);
+      collectExprEdits(ctx, s.value);
+      return;
+    }
+    case "expr":
+      collectExprEdits(ctx, s.expr);
+      return;
+    case "return":
+      if (s.value) collectExprEdits(ctx, s.value);
+      return;
+    case "if":
+      collectExprEdits(ctx, s.cond);
+      collectBlockEdits(ctx, s.then);
+      if (s.else) {
+        if (s.else.kind === "block") collectBlockEdits(ctx, s.else);
+        else collectStmtEdits(ctx, s.else);
+      }
+      return;
+    case "while":
+      collectExprEdits(ctx, s.cond);
+      collectBlockEdits(ctx, s.body);
+      return;
+    case "forRange":
+      collectExprEdits(ctx, s.start);
+      collectExprEdits(ctx, s.end);
+      collectBlockEdits(ctx, s.body);
+      return;
+    case "forEach":
+      collectExprEdits(ctx, s.iterable);
+      collectBlockEdits(ctx, s.body);
+      return;
+    case "fail":
+      if (s.value && s.value.kind !== "str" && s.value.kind !== "ident") collectExprEdits(ctx, s.value);
+      return;
+    case "block":
+    case "unchecked":
+    case "arena":
+      collectBlockEdits(ctx, s.body);
+      return;
+    case "defer":
+      collectStmtEdits(ctx, s.stmt);
+      return;
+    default:
+      return;
+  }
+}
+function collectBlockEdits(ctx, b) {
+  for (const s of b.stmts) collectStmtEdits(ctx, s);
+}
+function walkFuncEdits(ctx, d) {
+  collectBlockEdits(ctx, d.body);
+}
+function setEditionRule(target) {
+  return {
+    id: `edition-${target}`,
+    description: `pin \`edition ${target}\` at the top of the file`,
+    apply(ctx) {
+      const src = ctx.src;
+      const decl = ctx.program.decls.find((d) => d.kind === "edition");
+      if (decl && decl.kind === "edition") {
+        const start = src.locStart(decl.loc);
+        const m = /^edition\s+[^\s]+/.exec(src.text.slice(start));
+        const end = start + (m ? m[0].length : "edition".length);
+        const current = src.text.slice(start, end);
+        const next2 = `edition ${target}`;
+        if (current !== next2) {
+          ctx.edits.push({ start, end, text: next2, kind: "edition directive", noted: true });
+          addChange(ctx, "edition directive", start, end, next2);
+        }
+        return;
+      }
+      const next = `edition ${target}
+
+`;
+      ctx.edits.push({ start: 0, end: 0, text: next, kind: "edition directive added", noted: true });
+      addChange(ctx, "edition directive added", 0, 0, `edition ${target}`);
+    }
+  };
+}
+function lowerPropertiesRule() {
+  return {
+    id: "property-methods",
+    description: "lower properties to explicit get_/set_ methods and rewrite reads and writes",
+    apply(ctx) {
+      const src = ctx.src;
+      for (const d of ctx.program.decls) {
+        if (d.kind !== "struct" && d.kind !== "class") continue;
+        for (const p of d.properties ?? []) {
+          const nameStart = src.locStart(p.loc);
+          const propKw = src.text.lastIndexOf("property", nameStart);
+          if (propKw < 0) continue;
+          const afterName = nameStart + p.name.length;
+          const openProp = src.text.indexOf("{", afterName);
+          if (openProp < 0) continue;
+          const closeProp = matchDelim(src.text, openProp, "{", "}");
+          const propStart = propKw;
+          const propEnd = closeProp + 1;
+          const info = ctx.propNames.get(`${d.name}.${p.name}`);
+          const indent = src.indentAt(propStart);
+          const bodyInner = (b, open) => {
+            const close = matchDelim(src.text, open, "{", "}");
+            const inside = ctx.edits.filter((e) => e.start > open && e.end <= close);
+            for (const e of inside) {
+              if (!e.noted) {
+                addChange(ctx, e.kind, e.start, e.end, e.text, e.unsure);
+                e.noted = true;
+              }
+              const idx = ctx.edits.indexOf(e);
+              if (idx >= 0) ctx.edits.splice(idx, 1);
+            }
+            return applyEdits(src.text.slice(open + 1, close), inside.map((e) => ({ ...e, start: e.start - (open + 1), end: e.end - (open + 1) })));
+          };
+          const methods = [];
+          if (p.hasGet && p.getBody && info.get) {
+            const open = src.locStart(p.getBody.loc);
+            methods.push(`fn ${info.get}(self) -> ${p.ty} {${bodyInner(p.getBody, open)}}`);
+          }
+          if (p.setBody && info.set) {
+            const open = src.locStart(p.setBody.loc);
+            const param = p.setParam ?? "value";
+            methods.push(`fn ${info.set}(self, ${param}: ${p.ty}) {${bodyInner(p.setBody, open)}}`);
+          }
+          if (methods.length === 0) continue;
+          const next = methods.join(`
+${indent}`);
+          ctx.edits.push({ start: propStart, end: propEnd, text: next, kind: `property \`${p.name}\` to methods`, noted: true });
+          addChange(ctx, `property \`${p.name}\` on \`${d.name}\` to get/set methods`, propStart, propEnd, next);
+        }
+      }
+    }
+  };
+}
+function lowerOperatorsRule() {
+  return {
+    id: "operator-calls",
+    description: "lower overloaded operators to plain method calls",
+    apply(ctx) {
+      const src = ctx.src;
+      for (const d of ctx.program.decls) {
+        if (d.kind !== "struct" && d.kind !== "class") continue;
+        for (const m of d.methods) {
+          if (!m.name.startsWith("operator")) continue;
+          const op = m.name.slice("operator".length);
+          const methodName = ctx.opNames.get(d.name)?.get(op);
+          if (!methodName) continue;
+          const opTokPos = src.locStart(m.loc);
+          const opKw = src.text.lastIndexOf("operator", opTokPos);
+          if (opKw < 0) continue;
+          const paren = src.text.indexOf("(", opTokPos);
+          if (paren < 0) continue;
+          const oldPrefix = src.text.slice(opKw, paren + 1);
+          const nextPrefix = `fn ${methodName}(self, `;
+          ctx.edits.push({ start: opKw, end: paren + 1, text: nextPrefix, kind: `operator \`${op}\` declaration`, noted: true });
+          addChange(ctx, `operator \`${op}\` on \`${d.name}\` to method \`${methodName}\``, opKw, paren + 1, nextPrefix);
+        }
+      }
+    }
+  };
+}
+function deriveFailureName(text, used) {
+  const words = text.match(/[A-Za-z0-9]+/g) ?? [];
+  let base = words.map((w) => w[0].toUpperCase() + w.slice(1)).join("");
+  if (!base || !/^[A-Za-z_]/.test(base)) base = "Failure";
+  let name = base;
+  let n = 2;
+  while (used.has(name)) name = `${base}${n++}`;
+  used.add(name);
+  return name;
+}
+function failsInsertion(src, d, names) {
+  const bodyOpen = src.locStart(d.body.loc);
+  if (names.length === 0) return null;
+  const declStart = src.locStart(d.loc);
+  const header = src.text.slice(declStart, bodyOpen);
+  const failsIdx = header.search(/\bfails\b/);
+  if (failsIdx < 0) {
+    const before2 = src.text[bodyOpen - 1] ?? "";
+    const lead = before2 === " " || before2 === "	" || before2 === "\n" ? "" : " ";
+    return { start: bodyOpen, end: bodyOpen, text: `${lead}fails ${names.join(", ")} ` };
+  }
+  const absFails = declStart + failsIdx;
+  const afterFails = skipTrivia(src.text, absFails + "fails".length);
+  if (src.text[afterFails] === "{") {
+    const close = matchDelim(src.text, afterFails, "{", "}");
+    return { start: close, end: close, text: `, ${names.join(", ")} ` };
+  }
+  const before = src.text[bodyOpen - 1] ?? "";
+  const sep = before === " " || before === "	" || before === "\n" ? ", " : ", ";
+  return { start: bodyOpen, end: bodyOpen, text: `${sep}${names.join(", ")} ` };
+}
+function upFailStringRule() {
+  return {
+    id: "fail-named",
+    description: 'rewrite `fail "text"` to a named failure (`fails Name`, `fail Name`); marked unsure because the stderr text changes',
+    apply(ctx) {
+      const src = ctx.src;
+      const used = /* @__PURE__ */ new Set();
+      for (const d of ctx.program.decls) {
+        if (d.kind === "func") for (const f of d.fails) used.add(f);
+        if (d.kind === "struct" || d.kind === "class") for (const m of d.methods) for (const f of m.fails) used.add(f);
+        if (d.kind === "fileNeeds") for (const f of d.fails) used.add(f);
+      }
+      const byText = /* @__PURE__ */ new Map();
+      const nameFor = (text) => {
+        let n = byText.get(text);
+        if (!n) {
+          n = deriveFailureName(text, used);
+          byText.set(text, n);
+        }
+        return n;
+      };
+      const handleFunc = (d) => {
+        const newNames = [];
+        const existing = new Set(d.fails);
+        const processBlock = (b) => {
+          walkBlock(b, (st) => {
+            if (st.kind !== "fail" || !st.value || st.value.kind === "ident") return;
+            if (st.value.kind !== "str") {
+              ctx.cannotLower.push({
+                line: src.lineOf(src.locStart(st.loc)),
+                feature: "dynamic fail (the message is not a string literal)",
+                help: "Replace it with a named failure by hand: add `fails Name` to the function header and write `fail Name`."
+              });
+              return;
+            }
+            const msg = st.value.value;
+            const name = nameFor(msg);
+            if (!existing.has(name)) {
+              existing.add(name);
+              newNames.push(name);
+            }
+            const start = src.locStart(st.loc);
+            const end = exprEnd(src, st.value);
+            const reason = `failure name \`${name}\` was derived from the message text; the stderr message changes from "${msg}" to "fail: ${name}". Check this spot.`;
+            const replacement = withUnsureComment(ctx, start, `fail ${name}`, reason);
+            ctx.edits.push({ start, end, text: replacement, kind: `string fail to named failure \`${name}\``, unsure: reason, noted: true });
+            addChange(ctx, "string fail to named failure", start, end, `fail ${name}`, reason);
+            ctx.unsure.push({ line: src.lineOf(start), reason });
+          }, () => {
+          });
+        };
+        processBlock(d.body);
+        if (newNames.length > 0) {
+          const ins = failsInsertion(src, d, newNames);
+          if (ins) {
+            ctx.edits.push({ start: ins.start, end: ins.end, text: ins.text, kind: "add fails to header", noted: true });
+            addChange(ctx, "add `fails` to function header", ins.start, ins.end, ins.text);
+          }
+        }
+      };
+      for (const d of ctx.program.decls) {
+        if (d.kind === "func") handleFunc(d);
+        else if (d.kind === "struct" || d.kind === "class") {
+          for (const m of d.methods) handleFunc(m);
+          for (const p of d.properties ?? []) {
+            if (p.getBody) {
+              const fake = { kind: "func", name: `${d.name}.${p.name}.get`, params: [], returnType: p.ty, needs: [], fails: [], body: p.getBody, loc: p.loc, isPublic: true, isExport: false, isExtern: false, strict: true, isMethod: true, owner: d.name };
+              handleFunc(fake);
+            }
+            if (p.setBody) {
+              const fake = { kind: "func", name: `${d.name}.${p.name}.set`, params: [], returnType: "void", needs: [], fails: [], body: p.setBody, loc: p.loc, isPublic: true, isExport: false, isExtern: false, strict: true, isMethod: true, owner: d.name };
+              handleFunc(fake);
+            }
+          }
+        } else if (d.kind === "test") {
+          walkBlock(d.body, (st) => {
+            if (st.kind !== "fail" || !st.value || st.value.kind === "ident") return;
+            if (st.value.kind !== "str") {
+              ctx.cannotLower.push({
+                line: src.lineOf(src.locStart(st.loc)),
+                feature: "dynamic fail (the message is not a string literal)",
+                help: "Replace it with a named failure by hand: write `fail Name` inside a lenient test block."
+              });
+              return;
+            }
+            const msg = st.value.value;
+            const name = nameFor(msg);
+            const start = src.locStart(st.loc);
+            const end = exprEnd(src, st.value);
+            const reason = `failure name \`${name}\` was derived from the message text; the stderr message changes from "${msg}" to "fail: ${name}". Check this spot.`;
+            const replacement = withUnsureComment(ctx, start, `fail ${name}`, reason);
+            ctx.edits.push({ start, end, text: replacement, kind: `string fail to named failure \`${name}\``, unsure: reason, noted: true });
+            addChange(ctx, "string fail to named failure", start, end, `fail ${name}`, reason);
+            ctx.unsure.push({ line: src.lineOf(start), reason });
+          }, () => {
+          });
+        }
+      }
+    }
+  };
+}
+var REWRITE_RULES = {
+  "0.1->0.1": [setEditionRule("0.1")],
+  "0.2->0.2": [setEditionRule("0.2"), upFailStringRule()],
+  "0.2->0.1": [setEditionRule("0.1"), lowerPropertiesRule(), lowerOperatorsRule()],
+  "0.1->0.2": [setEditionRule("0.2"), upFailStringRule()]
+};
+var REWRITE_RULE_TABLE = Object.fromEntries(
+  Object.entries(REWRITE_RULES).map(([pair, rules]) => [pair, rules.map((r) => ({ id: r.id, description: r.description }))])
+);
+function emitStructuralEdits(ctx) {
+  for (const d of ctx.program.decls) {
+    if (d.kind === "func") walkFuncEdits(ctx, d);
+    else if (d.kind === "struct" || d.kind === "class") {
+      for (const m of d.methods) walkFuncEdits(ctx, m);
+      for (const p of d.properties ?? []) {
+        if (p.getBody) collectBlockEdits(ctx, p.getBody);
+        if (p.setBody) collectBlockEdits(ctx, p.setBody);
+      }
+    } else if (d.kind === "test") {
+      collectBlockEdits(ctx, d.body);
+    }
+  }
+}
+function applyChangesToEdits(ctx) {
+  for (const e of ctx.edits) {
+    if (e.noted) continue;
+    addChange(ctx, e.kind, e.start, e.end, e.text, e.unsure);
+    e.noted = true;
+  }
+}
+function migrateSource(text, opts) {
+  const file = opts.file ?? "input.noct";
+  const to = opts.to;
+  if (!MIGRATE_EDITIONS.includes(to)) {
+    return {
+      ok: false,
+      to,
+      fromEdition: null,
+      fromEffective: "0.2",
+      features: [],
+      builtins: [],
+      changes: [],
+      unsure: [],
+      cannotLower: [],
+      output: text,
+      diagnostics: [{ code: "E171", severity: "error", message: `Unsupported target edition \`${to}\`. Supported editions: ${MIGRATE_EDITIONS.join(", ")}.`, line: 1, phase: "type" }],
+      note: ""
+    };
+  }
+  const parsed = parse(text, file);
+  const program = parsed.program;
+  const editionDecl = program.decls.find((d) => d.kind === "edition");
+  const fromEdition = editionDecl ? editionDecl.value : null;
+  const fromEffective = fromEdition ?? "0.2";
+  const sema = analyze(program, {});
+  const diagnostics = [...parsed.diagnostics, ...sema.diags];
+  const { features, builtins } = analyzeFeatures(program, sema);
+  if (hasErrors(parsed.diagnostics) || hasErrors(sema.diags)) {
+    return {
+      ok: false,
+      to,
+      fromEdition,
+      fromEffective,
+      features,
+      builtins,
+      changes: [],
+      unsure: [],
+      cannotLower: [],
+      output: text,
+      diagnostics,
+      note: "The file has errors; migrate did not rewrite it. Fix the errors first."
+    };
+  }
+  const src = new Source(text);
+  const { propNames, opNames } = buildNameMaps(program);
+  const ctx = {
+    text,
+    program,
+    sema,
+    src,
+    target: to,
+    edits: [],
+    changes: [],
+    unsure: [],
+    cannotLower: [],
+    propNames,
+    opNames,
+    fromDeclared: fromEdition
+  };
+  const pair = `${fromEffective}->${to}`;
+  const rules = REWRITE_RULES[pair] ?? [];
+  const needStructural = rules.some((r) => r.id === "property-methods" || r.id === "operator-calls" || r.id === "fail-named");
+  if (rules.some((r) => r.id === "property-methods" || r.id === "operator-calls")) emitStructuralEdits(ctx);
+  const ordered = [...rules].sort((a, b) => rank(a.id) - rank(b.id));
+  for (const rule of ordered) rule.apply(ctx);
+  applyChangesToEdits(ctx);
+  const seen = /* @__PURE__ */ new Set();
+  const uniqueEdits = [];
+  for (const e of ctx.edits) {
+    const k = `${e.start}:${e.end}:${e.kind}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    uniqueEdits.push(e);
+  }
+  const output = applyEdits(text, uniqueEdits);
+  void needStructural;
+  const changed = output !== text;
+  const note = changed ? `Wrote a rewrite toward edition ${to}. The result may not be trusted as it is. Review the diff (git diff) or the backup, and run your own tests and checks. Even when check and tests pass, a pass is not proof that the program still does what it did.` : `No rewrite was needed for edition ${to}.`;
+  return {
+    ok: true,
+    to,
+    fromEdition,
+    fromEffective,
+    features,
+    builtins,
+    changes: [...ctx.changes].sort((a, b) => a.line - b.line),
+    unsure: ctx.unsure,
+    cannotLower: ctx.cannotLower,
+    output,
+    diagnostics,
+    note
+  };
+}
+function rank(id) {
+  switch (id) {
+    case "property-methods":
+      return 1;
+    case "operator-calls":
+      return 2;
+    case "edition-0.1":
+    case "edition-0.2":
+      return 3;
+    case "fail-named":
+      return 4;
+    default:
+      return 5;
+  }
+}
+
+// compiler/src/index.ts
+function hasErrors2(diags) {
   return diags.some((d) => d.severity === "error");
 }
 function compile(source, options = {}) {
   const target = options.target ?? "check";
   const file = options.file ?? "<input>";
   const parsed = parse(source, file);
-  if (hasErrors(parsed.diagnostics)) {
+  if (hasErrors2(parsed.diagnostics)) {
     return { ok: false, diagnostics: parsed.diagnostics };
   }
   const sema = analyze(parsed.program, { lint: options.lint });
   let diagnostics = [...parsed.diagnostics, ...sema.diags];
-  if (hasErrors(diagnostics)) {
+  if (hasErrors2(diagnostics)) {
     return { ok: false, diagnostics, sema };
   }
   if (target === "ir") {
@@ -6976,17 +8098,17 @@ function compile(source, options = {}) {
     const ir = buildTypedIr(parsed.program, sema);
     const lr = lowerToLlvm(ir, { file });
     diagnostics = [...diagnostics, ...lr.diagnostics];
-    return { ok: !hasErrors(diagnostics), diagnostics, ir, llvm: lr.ll, sema };
+    return { ok: !hasErrors2(diagnostics), diagnostics, ir, llvm: lr.ll, sema };
   }
   if (target === "c" || options.testMode) {
     const cgen = generateC(parsed.program, sema, { file, testMode: options.testMode });
     diagnostics = [...diagnostics, ...cgen.diagnostics];
-    return { ok: !hasErrors(diagnostics), diagnostics, c: cgen.code, sema };
+    return { ok: !hasErrors2(diagnostics), diagnostics, c: cgen.code, sema };
   }
   if (target === "wasm") {
     const wgen = generateWasm(parsed.program, sema, { file });
     diagnostics = [...diagnostics, ...wgen.diagnostics];
-    return { ok: !hasErrors(diagnostics), diagnostics, wasm: wgen.wasm, sema };
+    return { ok: !hasErrors2(diagnostics), diagnostics, wasm: wgen.wasm, sema };
   }
   return { ok: true, diagnostics, sema };
 }
@@ -7520,7 +8642,7 @@ editor extensions. See docs/roadmap.md.
 
 // compiler/src/cli.ts
 var SKIP_DIRS = /* @__PURE__ */ new Set([".noctis", "node_modules", ".git", "dist", "target", "coverage", "site", "compiler", ".vite"]);
-function hasErrors2(diags) {
+function hasErrors3(diags) {
   return diags.some((d) => d.severity === "error");
 }
 function formatDiag(d) {
@@ -7689,11 +8811,11 @@ function cmdCheck(args, lint) {
       continue;
     }
     const diags = [...project.diagnostics];
-    if (!hasErrors2(diags)) {
+    if (!hasErrors3(diags)) {
       const sema = analyze(project.program, { lint });
       diags.push(...sema.diags);
     }
-    const ok = !hasErrors2(diags);
+    const ok = !hasErrors3(diags);
     const dt = performance.now() - t0;
     if (!noCache) {
       cache.check[key] = { hash, ok, diagnostics: diags, files: absFiles };
@@ -7782,7 +8904,7 @@ function cmdTest(args) {
     const project = loadProject(target);
     const tests = project.program.decls.filter((d) => d.kind === "test");
     if (tests.length === 0) {
-      if (hasErrors2(project.diagnostics)) {
+      if (hasErrors3(project.diagnostics)) {
         anyFail = true;
         compileErrors.push(...project.diagnostics);
         if (!json) printDiags(project.diagnostics);
@@ -7794,7 +8916,7 @@ function cmdTest(args) {
     }
     const sema = analyze(project.program, {});
     const diags = [...project.diagnostics, ...sema.diags];
-    if (hasErrors2(diags)) {
+    if (hasErrors3(diags)) {
       anyFail = true;
       compileErrors.push(...diags);
       for (const t of tests) results.push({ file: target, name: t.name, status: "fail", timeMs: 0, message: "compile error" });
@@ -7832,7 +8954,7 @@ function cmdTest(args) {
       mkdirSync(binDir, { recursive: true });
       const cgen = generateC(project.program, sema, { file: project.entry, testMode: true });
       const all = [...diags, ...cgen.diagnostics];
-      if (hasErrors2(all)) {
+      if (hasErrors3(all)) {
         anyFail = true;
         compileErrors.push(...all);
         for (const t of tests) results.push({ file: target, name: t.name, status: "fail", timeMs: 0, message: "compile error" });
@@ -8028,7 +9150,7 @@ function buildOrRun(args, runAfter) {
   const project = loadProject(entry);
   const sema = analyze(project.program, {});
   const diagnostics = [...project.diagnostics, ...sema.diags];
-  if (hasErrors2(diagnostics)) {
+  if (hasErrors3(diagnostics)) {
     if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics }, null, 2) + "\n");
     else printDiags(diagnostics);
     return 1;
@@ -8036,7 +9158,7 @@ function buildOrRun(args, runAfter) {
   if (target === "wasm") {
     const wgen = generateWasm(project.program, sema, { file: project.entry });
     const all2 = [...diagnostics, ...wgen.diagnostics];
-    if (hasErrors2(all2) || !wgen.wasm) {
+    if (hasErrors3(all2) || !wgen.wasm) {
       if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all2 }, null, 2) + "\n");
       else printDiags(all2);
       return 1;
@@ -8073,7 +9195,7 @@ function buildOrRun(args, runAfter) {
   if (emit === "c") {
     const cgen2 = generateC(project.program, sema, { file: project.entry, testMode });
     const all2 = [...diagnostics, ...cgen2.diagnostics];
-    if (hasErrors2(all2)) {
+    if (hasErrors3(all2)) {
       if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all2 }, null, 2) + "\n");
       else printDiags(all2);
       return 1;
@@ -8136,7 +9258,7 @@ ${CLI_NAME}: no \`main\` function found in ${entry}
   }
   const cgen = generateC(project.program, sema, { file: project.entry, testMode });
   const all = [...diagnostics, ...cgen.diagnostics];
-  if (hasErrors2(all)) {
+  if (hasErrors3(all)) {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all }, null, 2) + "\n");
     else printDiags(all);
@@ -8572,6 +9694,154 @@ function cmdRepl() {
   });
   return 0;
 }
+function printMigrateFeatures(r) {
+  if (r.features.length === 0) process.stdout.write("  (none found)\n");
+  else for (const f of r.features) process.stdout.write(`  ${f.name}: ${f.count} (needs ${f.needs})
+`);
+  if (r.builtins.length) process.stdout.write(`Builtin and stdlib calls: ${r.builtins.join(", ")}
+`);
+  const sf = r.features.find((f) => f.name.startsWith("string failures"));
+  const n = sf?.count ?? 0;
+  if (n > 0) {
+    process.stdout.write(`Compatibility: ${n} string \`fail\` statement(s). Edition 0.2 warns W010 and names the replacement (a named failure); edition 0.1 accepts them without a warning.
+`);
+  } else {
+    process.stdout.write("Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.1.0). No unsupported future feature found.\n");
+  }
+}
+function cmdMigrate(args) {
+  let to = null;
+  let file = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--to") {
+      to = args[++i] ?? "";
+      continue;
+    }
+    if (a === "--help" || a === "-h") {
+      process.stdout.write(`usage: ${CLI_NAME} migrate <file> [--to 0.1|0.2]
+
+Without --to, report the language features and stdlib calls the file uses and which edition needs them.
+With --to, rewrite the file toward that edition, keep a backup at <file>.bak, and run check and test on the result.
+`);
+      return 0;
+    }
+    if (a.startsWith("-")) {
+      process.stderr.write(`${CLI_NAME}: unknown flag ${a}
+`);
+      return 2;
+    }
+    if (file) {
+      process.stderr.write(`${CLI_NAME}: migrate takes one file
+`);
+      return 2;
+    }
+    file = a;
+  }
+  if (!file) {
+    process.stdout.write(`${LANGUAGE} ${VERSION} supports editions ${MIGRATE_EDITIONS.join(" and ")}.
+`);
+    process.stdout.write(`Usage: ${CLI_NAME} migrate <file> [--to 0.1|0.2]
+`);
+    process.stdout.write("Without --to, it reports the features the file uses and the edition they need.\n");
+    process.stdout.write("With --to, it rewrites the file and then runs check and test.\n");
+    return 0;
+  }
+  if (to !== null && !MIGRATE_EDITIONS.includes(to)) {
+    process.stderr.write(`${CLI_NAME}: --to must be ${MIGRATE_EDITIONS.join(" or ")}
+`);
+    return 2;
+  }
+  if (!existsSync2(file)) {
+    process.stderr.write(`${CLI_NAME}: file not found: ${file}
+`);
+    return 1;
+  }
+  const text = readFileSync2(file, "utf8");
+  if (to === null) {
+    const r2 = migrateSource(text, { to: "0.2", file });
+    process.stdout.write(`File: ${file}
+`);
+    process.stdout.write(`Edition: ${r2.fromEdition ? `edition ${r2.fromEdition} (from the directive)` : `no directive; default edition ${r2.fromEffective}`}
+`);
+    if (r2.diagnostics.some((d) => d.severity === "error")) {
+      printDiags(r2.diagnostics.filter((d) => d.severity === "error"));
+      process.stdout.write("The file has errors; the feature report may be incomplete.\n");
+      return 1;
+    }
+    process.stdout.write("Features used:\n");
+    printMigrateFeatures(r2);
+    process.stdout.write(`Rewrite: run \`${CLI_NAME} migrate ${file} --to 0.1\` or \`--to 0.2\`.
+`);
+    return 0;
+  }
+  const r = migrateSource(text, { to, file });
+  if (!r.ok) {
+    printDiags(r.diagnostics);
+    process.stderr.write(`${CLI_NAME}: migrate did not rewrite ${file}: ${r.note}
+`);
+    return 1;
+  }
+  process.stdout.write(`Rewriting ${file} toward edition ${to} (from ${r.fromEffective}${r.fromEdition ? "" : " default"}).
+`);
+  process.stdout.write("Features used:\n");
+  printMigrateFeatures(r);
+  process.stdout.write(`
+Changes (${r.changes.length}):
+`);
+  if (r.changes.length === 0) process.stdout.write("  none\n");
+  for (const c of r.changes) {
+    process.stdout.write(`  line ${c.line}: ${c.kind}: \`${c.old}\` -> \`${c.next}\`${c.unsure ? " [unsure]" : ""}
+`);
+  }
+  if (r.unsure.length > 0) {
+    process.stdout.write(`
+Unsure spots (${r.unsure.length}): the migration is not sure about these. Each is marked in the code with a \`// migrate (unsure): ...\` comment.
+`);
+    for (const u of r.unsure) process.stdout.write(`  line ${u.line}: ${u.reason}
+`);
+  } else {
+    process.stdout.write("\nUnsure spots: none.\n");
+  }
+  if (r.cannotLower.length > 0) {
+    process.stdout.write(`
+Cannot be lowered (${r.cannotLower.length}); left as is, change by hand:
+`);
+    for (const c of r.cannotLower) process.stdout.write(`  line ${c.line}: ${c.feature}. ${c.help}
+`);
+  } else {
+    process.stdout.write("Cannot be lowered: none.\n");
+  }
+  const backup = `${file}.bak`;
+  const changed = r.output !== text;
+  process.stdout.write("\nWARNING: migrated code may not be trusted as it is. A rewrite changes the code itself, so the result can behave differently.\n");
+  process.stdout.write(`Review the diff (git diff) or the backup (${backup}), and run your own tests and checks. Even when check and tests pass below, a pass is not proof that the program still does what it did.
+
+`);
+  if (changed) {
+    writeFileSync(backup, text);
+    writeFileSync(file, r.output);
+    process.stdout.write(`Wrote ${file}. Backup: ${backup}.
+`);
+  } else {
+    process.stdout.write(`No text change was needed for edition ${to}; the file is unchanged.
+`);
+  }
+  const cliPath = process.argv[1];
+  const check = spawnSync(process.execPath, [cliPath, "check", file], { encoding: "utf8" });
+  process.stdout.write(`check: ${check.status === 0 ? "ok" : "failed"}
+`);
+  if (check.status !== 0) process.stdout.write((check.stdout || "") + (check.stderr || ""));
+  const testR = spawnSync(process.execPath, [cliPath, "test", file, "--force"], { encoding: "utf8" });
+  const noTests = /no tests in /.test(testR.stdout || "");
+  const tm = /(\d+) passed, (\d+) failed, (\d+) skipped/.exec(testR.stdout || "");
+  const testLabel = testR.status !== 0 ? "failed" : noTests ? "ok (no tests in this file)" : tm ? `ok (${tm[1]} passed, ${tm[2]} failed, ${tm[3]} skipped)` : "ok";
+  process.stdout.write(`test: ${testLabel}
+`);
+  if (testR.status !== 0) process.stdout.write((testR.stdout || "") + (testR.stderr || ""));
+  if (changed) process.stdout.write("migrate: kept the rewritten file and the backup. A passing check or test run is not proof that the program still does what it did.\n");
+  return check.status === 0 && testR.status === 0 ? 0 : 1;
+}
 function helpText() {
   return `${LANGUAGE} ${VERSION} (edition ${EDITION})
 
@@ -8588,7 +9858,7 @@ usage: ${CLI_NAME} <command> [options]
   doc [files]                            write .noctis/codebase.md
   explain <code>                         explain a diagnostic code
   guide                                  print the offline user guide
-  migrate                                print the edition status
+  migrate <file> [--to 0.1|0.2]          report features; rewrite toward an edition, then check and test
   ${CLI_NAME}                             start the REPL
 
 Not in 0.1: debug, profile, tune, bind, lsp, packages from git, Android, iOS.
@@ -8648,8 +9918,7 @@ switch (cmd) {
     process.stdout.write(GUIDE);
     break;
   case "migrate":
-    process.stdout.write(`${LANGUAGE} ${VERSION} supports editions 0.1 and 0.2. This build has no migrate rewrite rules yet; see docs/limits.md.
-`);
+    exitCode = cmdMigrate(rest);
     break;
   case "debug":
   case "profile":

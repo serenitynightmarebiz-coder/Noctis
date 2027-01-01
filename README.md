@@ -108,8 +108,9 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | Memory | Managed heap with a conservative mark-sweep collector; no manual control yet |
 | Built-ins | `print`/`println`, `len`, `str`, `int`, `float`, `assert`, `input`, `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.random`, `std.math` |
 | C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link`; C only, C++ untested |
-| CLI | `new`, `check`, `test`, `build` (`--emit c\|llvm\|ir`, `--target c\|wasm\|llvm`), `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (message only) |
+| CLI | `new`, `check`, `test`, `build` (`--emit c\|llvm\|ir`, `--target c\|wasm\|llvm`), `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (feature report; `--to 0.1\|0.2` rewrites) |
 | Editions | Works: `edition 0.1` or `edition 0.2` directive; E170 for future editions; W010 deprecation warning; stability programs in `compiler/test/stability/` |
+| Migration | Works between editions 0.1 and 0.2: report features; `--to 0.1` lowers properties and operators; `--to 0.2` rewrites `fail "text"` to a named failure (marked unsure); backup, then `check` and `test`; warns the result may differ |
 | Typed IR and LLVM path | Experimental: typed IR and LLVM IR for scalars, text, `print`/`println`, `len`, joins and lists; `--emit ir`, `--emit llvm`, `--target c\|llvm`; builds and runs with clang (CI `llvm-check.yml`); other features give E160 and fall back to C |
 | Incremental check and selective tests | Works; caches in `.noctis/` |
 | WebAssembly backend and playground | Works for a subset; see the Playground docs page |
@@ -143,7 +144,7 @@ noctis fix [files]
 noctis doc [files]
 noctis explain <code>
 noctis guide
-noctis migrate
+noctis migrate [file] [--to 0.1|0.2]
 noctis                      # REPL
 ```
 
@@ -242,8 +243,10 @@ scripts/            Compiler build, WASM smoke test, install.sh
   `fail`, and the rest give E160. Its runtime shim uses malloc and does not free. The GC options
   apply to C builds only.
 - Rust benchmarks do not run without rustc. Blood compatibility and C++ linking are not tested.
-- `fmt` only trims whitespace; the REPL does not keep variables between lines; `migrate` has
-  nothing to migrate yet.
+- `fmt` only trims whitespace; the REPL does not keep variables between lines.
+- `migrate` lowers properties and operators down to edition 0.1 and rewrites string `fail` up
+  to edition 0.2. It does not lower generics (not in the language) or `for x in list`, leaves
+  dynamic `fail` messages as they are and lists them, and marks each derived failure name unsure.
 - `debug`, `profile`, `tune`, `bind`, and `lsp` print that they are not implemented and exit 2.
 - Only Linux was tested. macOS and Windows are not tested.
 - The npm package is not published, and no public repository URL is set in the project files.

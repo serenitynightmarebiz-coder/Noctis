@@ -456,6 +456,17 @@ Files without the directive use edition 0.2. In 0.2 the string form `fail "boom"
 and names the replacement: a named failure with `fails Name` and `fail Name`. A future
 edition gives E170 and names the compiler version that supports it.
 
+`noctis migrate props.noct` reports what the file uses. `noctis migrate props.noct --to 0.1`
+pins edition 0.1, lowers a property to `get_value` and `set_value` methods, rewrites
+`c.value = 5` to `c.set_value(5)` and `c.value` to `c.get_value()`, keeps the original in
+`props.noct.bak`, then runs `check` and `test`. Overloaded operators lower the same way to
+plain method calls such as `op_add`. `--to 0.2` goes the other way: it pins edition 0.2 and
+rewrites `fail "text"` to a named failure. Each derived failure name is marked unsure in the
+code and in the report, because the stderr message changes. A feature that cannot be lowered
+stays as it is and is listed with its line. The run always warns that migrated code may not
+be trusted: review the diff and run your own tests. A passing check is not proof that the
+program still does what it did.
+
 ## 18. Typed IR and the LLVM path (experimental)
 
 `noctis build FILE --emit ir` prints the typed IR. `--emit llvm` prints LLVM IR text for the

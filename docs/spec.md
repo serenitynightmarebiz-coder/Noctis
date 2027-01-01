@@ -114,6 +114,29 @@ fix? }] }`.
 - `compiler/test/stability/` holds edition 0.1 programs. The test suite compiles and runs them
   on every change, so a breaking change fails the build.
 
+## Migration
+
+- `noctis migrate FILE` reports the features and builtin/stdlib calls a file uses and which
+  edition each needs. It does not change the file.
+- `noctis migrate FILE --to 0.1` pins edition 0.1 and lowers properties to `get_<name>` and
+  `set_<name>` methods (reads and writes are rewritten too), and lowers overloaded operators
+  to plain method calls (`op_add`, `op_sub`, `op_mul`, `op_div`, `op_mod`, `op_eq`, `op_ne`,
+  `op_lt`, `op_le`, `op_gt`, `op_ge`). The program keeps the same output.
+- `noctis migrate FILE --to 0.2` pins edition 0.2 and rewrites `fail "text"` to a named
+  failure (`fail Name`, with `fails Name` added to the function header). The failure name
+  comes from the message text, so the stderr text changes; each such spot is marked unsure
+  with a `// migrate (unsure): ...` comment and listed in the report.
+- Rewrite rules live in one table per edition pair (`REWRITE_RULES` in
+  `compiler/src/migrate.ts`). `compiler/test/migrate.test.mjs` checks the table and tests both
+  directions, unsure spots, and features that cannot be lowered.
+- An unsure spot is still rewritten and flagged in the code and the report. A feature that
+  cannot be lowered (for example `fail` with a non-literal message) is left as it is and
+  listed with its line and what to change by hand. Nothing is dropped silently.
+- `migrate` writes the original to `FILE.bak`, then runs `check` and `test` on the result. It
+  always warns that the result may not be trusted, tells the user to review the diff or backup
+  and run their own tests, and states that a passing check or test run is not proof that the
+  program still does what it did.
+
 ## Backends
 
 - The C backend through gcc is the fallback and the complete native backend. It handles every

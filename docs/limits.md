@@ -18,7 +18,7 @@ more; the sections at the end say where each part is meant to land.
 - Lists of struct values and lists of `void` are errors.
 - No structured concurrency or tasks.
 - No `requires`/`ensures` contracts and no proofs.
-- No editions beyond edition 2027. `noctis migrate` only prints a message.
+- No editions beyond 0.1 and 0.2.
 
 ## Memory
 
@@ -99,11 +99,19 @@ paths, game helpers (Vec2/Vec3, input, audio, window, UI).
 - LLVM builds were checked with clang 18.1.3 (Ubuntu 24.04) and run in the `llvm-check.yml`
   workflow on ubuntu-latest. That workflow measures the four benchmarks on both backends; the
   table is in `benchmarks/RESULTS.md` under "LLVM backend". In the measured run LLVM was
-  slower on all four: fib 1.22x, sum 1.08x, sieve 1.18x, sieve_prealloc 2.68x (LLVM median / C median).
-  sieve_prealloc is slower because list access goes through runtime helper calls that clang
+  slower on all four benchmarks (see the table for the current numbers). sieve_prealloc is
+  the slowest relative to C because list access goes through runtime helper calls that clang
   does not inline across the module and the shim.
-- `noctis migrate` reports the supported editions only. It has no `--to` rewrite rules
-  yet, so bidirectional migration is future work.
+- `noctis migrate FILE` reports features and builtin/stdlib calls. `--to 0.1` lowers
+  properties to `get_`/`set_` methods and overloaded operators to `op_add`/... method calls,
+  and pins edition 0.1. `--to 0.2` rewrites `fail "text"` to a named failure (marked unsure,
+  because the stderr text changes) and pins edition 0.2. Each rewrite rule table entry is
+  tested in `compiler/test/migrate.test.mjs`.
+- Not lowered yet: generics do not exist in the language; `for x in list` is accepted by both
+  editions so it is not lowered; there are no memory-model or concurrency rewrites. A `fail`
+  with a non-literal message cannot be lowered and is listed with its line. `migrate` writes
+  `FILE.bak`, runs `check` and `test`, marks unsure spots in the code, and always warns that
+  the result may not be trusted as it is.
 - Interfaces with default methods, error values, generics, maps, JSON, dates, regex and
   the rest of the 0.2 feature list are not implemented yet.
 

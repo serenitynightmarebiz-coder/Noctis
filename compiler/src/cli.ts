@@ -12,6 +12,8 @@ import { analyze } from "./sema.ts";
 import { generateC } from "./codegen_c.ts";
 import { generateWasm } from "./codegen_wasm.ts";
 import { LLVM_RUNTIME_C } from "./runtime_llvm.ts";
+import { migrateSource, MIGRATE_EDITIONS } from "./migrate.ts";
+import type { MigrateReport } from "./migrate.ts";
 import { loadProject, projectHash, sha256 } from "./project.ts";
 import { LANGUAGE, VERSION, EDITION, FILE_EXT, CLI_NAME } from "./brand.ts";
 import { GUIDE } from "./guide.ts";
@@ -974,6 +976,117 @@ function cmdRepl(): number {
   return 0;
 }
 
+// ---------- migrate ----------
+
+function printMigrateFeatures(r: MigrateReport): void {
+  if (r.features.length === 0) process.stdout.write("  (none found)\n");
+  else for (const f of r.features) process.stdout.write(`  ${f.name}: ${f.count} (needs ${f.needs})\n`);
+  if (r.builtins.length) process.stdout.write(`Builtin and stdlib calls: ${r.builtins.join(", ")}\n`);
+  const sf = r.features.find((f) => f.name.startsWith("string failures"));
+  const n = sf?.count ?? 0;
+  if (n > 0) {
+    process.stdout.write(`Compatibility: ${n} string \`fail\` statement(s). Edition 0.2 warns W010 and names the replacement (a named failure); edition 0.1 accepts them without a warning.\n`);
+  } else {
+    process.stdout.write("Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.1.0). No unsupported future feature found.\n");
+  }
+}
+
+function cmdMigrate(args: string[]): number {
+  let to: string | null = null;
+  let file = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--to") { to = args[++i] ?? ""; continue; }
+    if (a === "--help" || a === "-h") {
+      process.stdout.write(`usage: ${CLI_NAME} migrate <file> [--to 0.1|0.2]\n\nWithout --to, report the language features and stdlib calls the file uses and which edition needs them.\nWith --to, rewrite the file toward that edition, keep a backup at <file>.bak, and run check and test on the result.\n`);
+      return 0;
+    }
+    if (a.startsWith("-")) { process.stderr.write(`${CLI_NAME}: unknown flag ${a}\n`); return 2; }
+    if (file) { process.stderr.write(`${CLI_NAME}: migrate takes one file\n`); return 2; }
+    file = a;
+  }
+  if (!file) {
+    process.stdout.write(`${LANGUAGE} ${VERSION} supports editions ${MIGRATE_EDITIONS.join(" and ")}.\n`);
+    process.stdout.write(`Usage: ${CLI_NAME} migrate <file> [--to 0.1|0.2]\n`);
+    process.stdout.write("Without --to, it reports the features the file uses and the edition they need.\n");
+    process.stdout.write("With --to, it rewrites the file and then runs check and test.\n");
+    return 0;
+  }
+  if (to !== null && !MIGRATE_EDITIONS.includes(to)) {
+    process.stderr.write(`${CLI_NAME}: --to must be ${MIGRATE_EDITIONS.join(" or ")}\n`);
+    return 2;
+  }
+  if (!existsSync(file)) { process.stderr.write(`${CLI_NAME}: file not found: ${file}\n`); return 1; }
+  const text = readFileSync(file, "utf8");
+
+  if (to === null) {
+    const r = migrateSource(text, { to: "0.2", file });
+    process.stdout.write(`File: ${file}\n`);
+    process.stdout.write(`Edition: ${r.fromEdition ? `edition ${r.fromEdition} (from the directive)` : `no directive; default edition ${r.fromEffective}`}\n`);
+    if (r.diagnostics.some((d) => d.severity === "error")) {
+      printDiags(r.diagnostics.filter((d) => d.severity === "error"));
+      process.stdout.write("The file has errors; the feature report may be incomplete.\n");
+      return 1;
+    }
+    process.stdout.write("Features used:\n");
+    printMigrateFeatures(r);
+    process.stdout.write(`Rewrite: run \`${CLI_NAME} migrate ${file} --to 0.1\` or \`--to 0.2\`.\n`);
+    return 0;
+  }
+
+  const r = migrateSource(text, { to, file });
+  if (!r.ok) {
+    printDiags(r.diagnostics);
+    process.stderr.write(`${CLI_NAME}: migrate did not rewrite ${file}: ${r.note}\n`);
+    return 1;
+  }
+  process.stdout.write(`Rewriting ${file} toward edition ${to} (from ${r.fromEffective}${r.fromEdition ? "" : " default"}).\n`);
+  process.stdout.write("Features used:\n");
+  printMigrateFeatures(r);
+  process.stdout.write(`\nChanges (${r.changes.length}):\n`);
+  if (r.changes.length === 0) process.stdout.write("  none\n");
+  for (const c of r.changes) {
+    process.stdout.write(`  line ${c.line}: ${c.kind}: \`${c.old}\` -> \`${c.next}\`${c.unsure ? " [unsure]" : ""}\n`);
+  }
+  if (r.unsure.length > 0) {
+    process.stdout.write(`\nUnsure spots (${r.unsure.length}): the migration is not sure about these. Each is marked in the code with a \`// migrate (unsure): ...\` comment.\n`);
+    for (const u of r.unsure) process.stdout.write(`  line ${u.line}: ${u.reason}\n`);
+  } else {
+    process.stdout.write("\nUnsure spots: none.\n");
+  }
+  if (r.cannotLower.length > 0) {
+    process.stdout.write(`\nCannot be lowered (${r.cannotLower.length}); left as is, change by hand:\n`);
+    for (const c of r.cannotLower) process.stdout.write(`  line ${c.line}: ${c.feature}. ${c.help}\n`);
+  } else {
+    process.stdout.write("Cannot be lowered: none.\n");
+  }
+
+  const backup = `${file}.bak`;
+  const changed = r.output !== text;
+  process.stdout.write("\nWARNING: migrated code may not be trusted as it is. A rewrite changes the code itself, so the result can behave differently.\n");
+  process.stdout.write(`Review the diff (git diff) or the backup (${backup}), and run your own tests and checks. Even when check and tests pass below, a pass is not proof that the program still does what it did.\n\n`);
+  if (changed) {
+    writeFileSync(backup, text);
+    writeFileSync(file, r.output);
+    process.stdout.write(`Wrote ${file}. Backup: ${backup}.\n`);
+  } else {
+    process.stdout.write(`No text change was needed for edition ${to}; the file is unchanged.\n`);
+  }
+
+  const cliPath = process.argv[1]!;
+  const check = spawnSync(process.execPath, [cliPath, "check", file], { encoding: "utf8" });
+  process.stdout.write(`check: ${check.status === 0 ? "ok" : "failed"}\n`);
+  if (check.status !== 0) process.stdout.write((check.stdout || "") + (check.stderr || ""));
+  const testR = spawnSync(process.execPath, [cliPath, "test", file, "--force"], { encoding: "utf8" });
+  const noTests = /no tests in /.test(testR.stdout || "");
+  const tm = /(\d+) passed, (\d+) failed, (\d+) skipped/.exec(testR.stdout || "");
+  const testLabel = testR.status !== 0 ? "failed" : noTests ? "ok (no tests in this file)" : tm ? `ok (${tm[1]} passed, ${tm[2]} failed, ${tm[3]} skipped)` : "ok";
+  process.stdout.write(`test: ${testLabel}\n`);
+  if (testR.status !== 0) process.stdout.write((testR.stdout || "") + (testR.stderr || ""));
+  if (changed) process.stdout.write("migrate: kept the rewritten file and the backup. A passing check or test run is not proof that the program still does what it did.\n");
+  return check.status === 0 && testR.status === 0 ? 0 : 1;
+}
+
 // ---------- help ----------
 
 function helpText(): string {
@@ -992,7 +1105,7 @@ usage: ${CLI_NAME} <command> [options]
   doc [files]                            write .noctis/codebase.md
   explain <code>                         explain a diagnostic code
   guide                                  print the offline user guide
-  migrate                                print the edition status
+  migrate <file> [--to 0.1|0.2]          report features; rewrite toward an edition, then check and test
   ${CLI_NAME}                             start the REPL
 
 Not in 0.1: debug, profile, tune, bind, lsp, packages from git, Android, iOS.
@@ -1055,7 +1168,7 @@ switch (cmd) {
     process.stdout.write(GUIDE);
     break;
   case "migrate":
-    process.stdout.write(`${LANGUAGE} ${VERSION} supports editions 0.1 and 0.2. This build has no migrate rewrite rules yet; see docs/limits.md.\n`);
+    exitCode = cmdMigrate(rest);
     break;
   case "debug":
   case "profile":

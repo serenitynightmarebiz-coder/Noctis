@@ -17,7 +17,7 @@ noctis fix [files]
 noctis doc [files]
 noctis explain <code>
 noctis guide
-noctis migrate
+noctis migrate [file] [--to 0.1|0.2]
 noctis                          # REPL
 ```
 
@@ -225,12 +225,77 @@ effects, failures, lists, classes, tests, C interop, and the command list.
 
 ## `migrate`
 
-Reports the supported editions. This build has no rewrite rules yet and no `--to`
-option; see `docs/limits.md`.
+`noctis migrate <file>` reports the language features and builtin/stdlib calls the file
+uses and which edition each needs. It does not change the file.
+
+`noctis migrate <file> --to <edition>` rewrites the file toward edition `0.1` or `0.2`,
+saves the original to `<file>.bak`, and runs `check` and `test` on the result. `--to` takes
+`0.1` or `0.2`; any other value exits 2. The rewrite rules live in one table per edition
+pair in `compiler/src/migrate.ts` (`REWRITE_RULES`).
+
+- Down to `0.1`: pins `edition 0.1`. Lowers each property to `get_<name>` and `set_<name>`
+  methods and rewrites reads and writes. Lowers overloaded operators to plain method calls
+  (`op_add`, `op_sub`, `op_mul`, `op_div`, `op_mod`, `op_eq`, `op_ne`, `op_lt`, `op_le`,
+  `op_gt`, `op_ge`). The program keeps the same output.
+- Up to `0.2`: pins `edition 0.2` and rewrites `fail "text"` to a named failure (`fail Name`,
+  with `fails Name` added to the function header). The name comes from the message text, so
+  the stderr text changes; each such spot is marked unsure in the code and in the report.
+- Unsure spots are still rewritten. Each gets a `// migrate (unsure): ...` comment in the code
+  and a line in the report.
+- A feature that cannot be lowered is left as it is and listed with its line. For example, a
+  `fail` with a non-literal message is listed and not changed.
+- `migrate` always warns that the result may not be trusted, tells you to review the diff or
+  the backup and run your own tests, and states that a passing check or test run is not proof
+  that the program still does what it did.
+
+```text
+$ noctis migrate props.noct
+File: props.noct
+Edition: no directive; default edition 0.2
+Features used:
+  structs: 1 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+  properties: 1 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+  property get blocks: 1 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+  property set blocks: 1 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+  functions: 1 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+  struct values: 1 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+  property reads: 2 (needs Noctis 0.1.0 (edition 0.1 and 0.2))
+Builtin and stdlib calls: print
+Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.1.0). No unsupported future feature found.
+Rewrite: run `noctis migrate props.noct --to 0.1` or `--to 0.2`.
+```
+
+`--to 0.1` on a copy of `examples/properties.noct` prints (shortened):
+
+```text
+$ noctis migrate props.noct --to 0.1
+Rewriting props.noct toward edition 0.1 (from 0.2 default).
+...
+Changes (4):
+  line 1: edition directive added: `` -> `edition 0.1`
+  line 3: property `value` on `Counter` to get/set methods: ...
+  line 7: property write `value` to `set_value` call: `c.value = 5` -> `c.set_value(5)`
+  line 8: property read `value` to `get_value` call: `c.value` -> `c.get_value()`
+
+Unsure spots: none.
+Cannot be lowered: none.
+
+WARNING: migrated code may not be trusted as it is. ...
+Review the diff (git diff) or the backup (props.noct.bak), and run your own tests and checks. ...
+
+Wrote props.noct. Backup: props.noct.bak.
+check: ok
+test: ok (no tests in this file)
+```
+
+With no file name, `noctis migrate` prints the supported editions and the usage line:
 
 ```text
 $ noctis migrate
-Noctis 0.1.0 supports editions 0.1 and 0.2. This build has no migrate rewrite rules yet; see docs/limits.md.
+Noctis 0.1.0 supports editions 0.1 and 0.2.
+Usage: noctis migrate <file> [--to 0.1|0.2]
+Without --to, it reports the features the file uses and the edition they need.
+With --to, it rewrites the file and then runs check and test.
 ```
 
 ## REPL

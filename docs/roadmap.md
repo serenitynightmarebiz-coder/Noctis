@@ -42,7 +42,8 @@ run covers it.
   values are not built.
 - Diagnostics: JSON output exists for check, lint, test, and build. LSP and editor diagnostics
   are not built.
-- Migrate: edition 2027 is the only edition, so there is nothing to migrate yet.
+- Migrate: reports features and rewrites between edition 0.1 and 0.2 (properties, overloaded
+  operators, string `fail`). Generics and list-loop lowering are not built.
 
 ## Not started
 

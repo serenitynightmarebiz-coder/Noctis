@@ -13,6 +13,8 @@ export { generateC } from "./codegen_c.ts";
 export { generateWasm } from "./codegen_wasm.ts";
 export { buildTypedIr, formatIr } from "./ir.ts";
 export { lowerToLlvm } from "./llvm.ts";
+export { migrateSource, analyzeFeatures, REWRITE_RULES, REWRITE_RULE_TABLE, MIGRATE_EDITIONS } from "./migrate.ts";
+export type { MigrateReport, MigrateChange, MigrateCannotLower, MigrateFeature } from "./migrate.ts";
 export type { IrModule } from "./ir.ts";
 export { LANGUAGE, VERSION, EDITION, FILE_EXT, CLI_NAME } from "./brand.ts";
 export type { Diagnostic, Program, Expr, Stmt } from "./types.ts";

@@ -24,14 +24,14 @@ Method:
 <!-- llvm-backend:start -->
 ## LLVM backend
 
-Measured on 2027-01-01T19:21:08.195Z with Node v24.22.1 and Ubuntu clang version 18.1.3 (1ubuntu1).
+Measured on 2027-01-01T19:41:29.769Z with Node v24.22.1 and Ubuntu clang version 18.1.3 (1ubuntu1).
 LLVM: `noctis build --target llvm` (typed IR to LLVM IR, then clang -O2 with the runtime shim). C: `noctis build --target c` (generated C, gcc -O2).
 Wall clock around the whole process, including startup: one warm-up run, then 10 timed runs. Min and median in ms. The ratio is LLVM median divided by C median; values above 1.00x mean LLVM is slower.
 
 | Benchmark | LLVM external (min / median ms) | C external (min / median ms) | LLVM / C | Output |
 |---|---|---|---|---|
-| fib | 13.42 / 15.26 | 11.29 / 13.56 | 1.13x | `832040` |
-| sum | 72.91 / 76.81 | 69.51 / 74.36 | 1.03x | `3749999775000003` |
-| sieve | 22.51 / 29.5 | 15.84 / 16.79 | 1.76x | `78498` |
-| sieve_prealloc | 110.21 / 119.34 | 42.33 / 45.9 | 2.60x | `78498` |
+| fib | 11.85 / 13.67 | 11.83 / 13.24 | 1.03x | `832040` |
+| sum | 75.53 / 78.88 | 70.9 / 73.17 | 1.08x | `3749999775000003` |
+| sieve | 23.54 / 25.02 | 16.84 / 19.97 | 1.25x | `78498` |
+| sieve_prealloc | 110.29 / 116.4 | 39.82 / 44.46 | 2.62x | `78498` |
 <!-- llvm-backend:end -->
