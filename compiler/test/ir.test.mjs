@@ -105,13 +105,27 @@ test("LLVM text is emitted for the scalar core subset", () => {
   assert.match(r.llvm, /icmp slt i64/);
   assert.match(r.llvm, /call i64 @"fib"/);
   assert.match(r.llvm, /add i64|sub i64/);
-  assert.match(r.llvm, /define void @"main"\(\)/);
+  assert.match(r.llvm, /define void @"__noctis_main"\(\)/);
 });
 
 test("LLVM lowering reports unsupported features clearly", () => {
-  const r = compile(`main {\n    print("hi")\n}\n`, { file: "hello.noct", target: "llvm" });
+  const r = compile(`main {\n    assert(1 == 1)\n}\n`, { file: "assert.noct", target: "llvm" });
   assert.equal(r.ok, false);
   assert.ok(r.diagnostics.some((d) => d.code === "E160"));
+});
+
+test("LLVM text covers print, text joins, len, and lists", () => {
+  const src = `main {\n    let xs: [i64] = []\n    xs.push(1)\n    let s = "hi " + str(xs[0])\n    print(s, len(s), len(xs))\n    for x in xs {\n        print(x)\n    }\n}\n`;
+  const r = compile(src, { file: "text.noct", target: "llvm" });
+  assert.equal(r.ok, true, r.diagnostics.map((d) => d.message).join("; "));
+  assert.match(r.llvm, /declare i32 @printf\(ptr, \.\.\.\)/);
+  assert.match(r.llvm, /call ptr @n_str_concat/);
+  assert.match(r.llvm, /getelementptr inbounds \{ i64, ptr \}/);
+  assert.match(r.llvm, /declare i64 @n_str_len\(ptr\)/);
+  assert.match(r.llvm, /call void @n_list_push_i/);
+  assert.match(r.llvm, /call i64 @n_list_len/);
+  assert.match(r.llvm, /call i64 @n_list_get_i/);
+  assert.match(r.llvm, /define void @"__noctis_main"\(\)/);
 });
 
 test("build reports the backend and falls back to C when LLVM tools are missing", () => {

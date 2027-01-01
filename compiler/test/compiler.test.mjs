@@ -407,7 +407,7 @@ test("WebAssembly backend reports unsupported features clearly", () => {
 
 test("garbage collector stress mode survives allocation churn", () => {
   const dir = tmp();
-  const r = runProgram(dir, "gc.noct", `main {\n    let xs: [str] = []\n    for i in 0..500 {\n        xs.push("item " + i)\n        if xs.len() > 20 { xs = ["fresh " + i] }\n    }\n    print(xs[0], xs.len())\n}\n`, { env: { NOCTIS_GC_STRESS: "1", NOCTIS_GC_STATS: "1" } });
+  const r = runProgram(dir, "gc.noct", `main {\n    let xs: [str] = []\n    for i in 0..500 {\n        xs.push("item " + i)\n        if xs.len() > 20 { xs = ["fresh " + i] }\n    }\n    print(xs[0], xs.len())\n}\n`, { env: { NOCTIS_GC_STRESS: "1", NOCTIS_GC_STATS: "1" }, args: ["--target", "c"] });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "fresh 480 20\n");
   assert.match(r.stderr, /\[noctis gc\] allocations=\d+ collections=\d+/);
@@ -491,13 +491,13 @@ test("a loop body arena drops temporary lists each iteration without per-iterati
   const src = `main {\n    let total = 0\n    for i in 0..5000 {\n        let xs = [i, i + 1, i + 2]\n        xs.push(7)\n        total += xs[0] + xs.len()\n    }\n    print(total)\n}\n`;
   for (const stress of [false, true]) {
     const env = stress ? { NOCTIS_GC_STATS: "1", NOCTIS_GC_STRESS: "1" } : { NOCTIS_GC_STATS: "1" };
-    const r = runProgram(dir, "arena.noct", src, { env });
+    const r = runProgram(dir, "arena.noct", src, { env, args: ["--target", "c"] });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, "12517500\n");
     assert.match(r.stderr, /allocations=0 collections=\d+ live_objects=0 live_bytes=0 arena_allocations=[1-9]\d*/);
   }
   // A list that escapes to a call result is still collected by the GC, not freed early.
-  const esc = runProgram(dir, "esc.noct", `fn make(xs: [i64]) -> [i64] {\n    let out = [xs[0]]\n    out.push(99)\n    return out\n}\nmain {\n    let a = [1, 2]\n    let b = make(a)\n    a.push(3)\n    print(a, b)\n}\n`, { env: { NOCTIS_GC_STATS: "1" } });
+  const esc = runProgram(dir, "esc.noct", `fn make(xs: [i64]) -> [i64] {\n    let out = [xs[0]]\n    out.push(99)\n    return out\n}\nmain {\n    let a = [1, 2]\n    let b = make(a)\n    a.push(3)\n    print(a, b)\n}\n`, { env: { NOCTIS_GC_STATS: "1" }, args: ["--target", "c"] });
   assert.equal(esc.status, 0, esc.stderr);
   assert.equal(esc.stdout, "[1, 2, 3] [1, 99]\n");
   rmSync(dir, { recursive: true, force: true });
@@ -506,10 +506,10 @@ test("a loop body arena drops temporary lists each iteration without per-iterati
 test("in-process time report is emitted only when requested", () => {
   const dir = tmp();
   const p = write(dir, "time.noct", `main {\n    print(1 + 1)\n}\n`);
-  const plain = cli(["run", p], { cwd: dir });
+  const plain = cli(["run", p, "--target", "c"], { cwd: dir });
   assert.equal(plain.status, 0, plain.stderr);
   assert.equal(plain.stderr, "");
-  const timed = cli(["run", p], { cwd: dir, env: { NOCTIS_TIME_REPORT: "1" } });
+  const timed = cli(["run", p, "--target", "c"], { cwd: dir, env: { NOCTIS_TIME_REPORT: "1" } });
   assert.equal(timed.status, 0, timed.stderr);
   assert.match(timed.stderr, /\[noctis time\] \d+/);
   rmSync(dir, { recursive: true, force: true });

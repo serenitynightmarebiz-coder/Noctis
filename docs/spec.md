@@ -116,13 +116,25 @@ fix? }] }`.
 
 ## Backends
 
-- The C backend through gcc is the fallback and the only complete native backend.
+- The C backend through gcc is the fallback and the complete native backend. It handles every
+  feature the LLVM path does not.
 - A typed IR (`compiler/src/ir.ts`) carries types, effects and the memory mode. The LLVM IR
-  text emitter (`compiler/src/llvm.ts`) covers the core scalar subset: `i64`, `f64`, `bool`,
-  `void`, arithmetic, comparisons, `if`, `while`, `for a..b`, and direct calls. Other features
-  give E160.
+  emitter (`compiler/src/llvm.ts`) covers the core scalar, text and list subset: `i64`, `f64`,
+  `bool`, `str`, `void` returns, arithmetic, comparisons, `if`, `while`, `for a..b`,
+  `for x in list`, direct calls, `print`/`println` (also `std.io.*`), `len`, `str(x)`, text
+  literals and `+` joins, `==`/`!=` on text, and lists of `i64`/`f64`/`bool`/`str` with index
+  read and write, `push`, `pop`, `len`, `.len` and `[]` literals. Other features give E160.
+- The LLVM module calls libc `printf` with format strings emitted in the module. Text joins,
+  number-to-text conversion, `len`, and list storage use a small C runtime shim
+  (`compiler/src/runtime_llvm.ts`) compiled and linked with the program. Whole number
+  division and modulo by zero stop with the same messages as the C backend.
 - `noctis build` uses the LLVM path when `clang` or `llc` is installed and the program lowers.
-  Otherwise it falls back to C, and the build line names the backend.
+  `--target c` forces C; `--target llvm` forces LLVM. Otherwise it falls back to C, and the
+  build line names the backend.
+- `.github/workflows/llvm-check.yml` installs clang on ubuntu-latest, builds and runs
+  `examples/fib.noct`, `examples/greet.noct` and `benchmarks/src/sum.noct` with `--target llvm`,
+  and measures the four benchmarks on both backends. The table is in `benchmarks/RESULTS.md`
+  under "LLVM backend" and in `benchmarks/results.json` as `llvmBackend`.
 - The WebAssembly backend is separate and covers the subset described in the tour.
 
 ## Not in 0.1

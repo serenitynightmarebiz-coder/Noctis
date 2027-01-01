@@ -29,8 +29,9 @@ must declare the effects and failures it uses.
 
 The language is based on the goals of Blood. It is not source-compatible with Blood, and Blood
 compatibility is not tested in this tree (Blood and rustc are not installed on the build machine).
-Noctis 0.1 compiles through C and gcc, and a separate backend writes WebAssembly for the browser
-playground.
+Noctis 0.1 compiles through C and gcc. On machines with clang or llc it uses an experimental
+typed-IR LLVM path for a subset (scalars, text, printing, lists). A separate backend writes
+WebAssembly for the browser playground.
 
 This repository holds a working 0.1 compiler, command line tools, examples, measured benchmarks,
 and a website with a live WebAssembly playground. License: MIT.
@@ -109,10 +110,10 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link`; C only, C++ untested |
 | CLI | `new`, `check`, `test`, `build` (`--emit c\|llvm\|ir`, `--target c\|wasm\|llvm`), `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (message only) |
 | Editions | Works: `edition 0.1` or `edition 0.2` directive; E170 for future editions; W010 deprecation warning; stability programs in `compiler/test/stability/` |
-| Typed IR and LLVM path | Experimental: typed IR and LLVM IR text for core scalars; `--emit ir`, `--emit llvm`, `--target llvm`; falls back to C; native LLVM build untested here (`clang`/`llc` not installed) |
+| Typed IR and LLVM path | Experimental: typed IR and LLVM IR for scalars, text, `print`/`println`, `len`, joins and lists; `--emit ir`, `--emit llvm`, `--target c\|llvm`; builds and runs with clang (CI `llvm-check.yml`); other features give E160 and fall back to C |
 | Incremental check and selective tests | Works; caches in `.noctis/` |
 | WebAssembly backend and playground | Works for a subset; see the Playground docs page |
-| Benchmarks | Measured against C; Rust is not measured (no rustc) |
+| Benchmarks | Measured against C and the LLVM path (`benchmarks/RESULTS.md`, "LLVM backend" section); Rust is not measured (no rustc) |
 | Website | Astryx + Vite; home, docs with URLs, playground, install, benchmarks, roadmap |
 | Not in 0.1 | Interfaces with default methods, generics, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
 
@@ -166,6 +167,10 @@ Both the Noctis and C rows compile with gcc -O2 (`noctis build --opt 2`). Noctis
 measures generated C plus the small runtime, not a separate machine-code generator. fib and sum
 are within run-to-run noise of C. The sieve is slower because Noctis uses a growable,
 garbage-collected list of bools while C uses one malloc'd byte array.
+
+A second table in `benchmarks/RESULTS.md` under "LLVM backend" compares `--target llvm` with
+`--target c` on the same machine (clang 18.1.3). In that run LLVM was slower on all four
+benchmarks. Repeat `compiler/test/llvm.test.mjs` with clang installed to measure your machine.
 
 The command line tool builds native programs at `-O0` by default so the conservative collector
 can scan the stack safely. `--opt 2` is for allocation-light programs and benchmarks.
@@ -233,6 +238,9 @@ scripts/            Compiler build, WASM smoke test, install.sh
   exercised only by the sieve benchmark.
 - The WebAssembly backend is a separate code path and supports a subset (`print`, numbers, bools,
   text values, control flow, calls). Classes, structs, lists, and text joins are not in it.
+- The LLVM path covers scalars, text and lists only; structs, classes, enums, methods, `assert`,
+  `fail`, and the rest give E160. Its runtime shim uses malloc and does not free. The GC options
+  apply to C builds only.
 - Rust benchmarks do not run without rustc. Blood compatibility and C++ linking are not tested.
 - `fmt` only trims whitespace; the REPL does not keep variables between lines; `migrate` has
   nothing to migrate yet.

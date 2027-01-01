@@ -375,5 +375,170 @@
     "rustc was not found on this machine; Rust numbers are absent, not estimated.",
     "sieve_prealloc is a fairness note: it runs the sieve 10 times on storage allocated once before the rounds. Noctis has no reserve, so it fills the list once before the rounds and reinitialises it each round; C allocates one malloc'd array. It isolates sieve work from list growth cost.",
     "In-process timing covers code inside main; in Noctis it starts after runtime init. It is not comparable to the external column for very short runs because timer overhead is included."
-  ]
+  ],
+  "llvmBackend": {
+    "date": "2027-01-01T19:21:08.195Z",
+    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "node": "v24.22.1",
+    "runs": 10,
+    "method": "noctis build --target llvm (typed IR -> LLVM IR -> clang -O2 with the runtime shim) vs noctis build --target c (generated C, gcc -O2). Wall clock around the whole process, one warm-up run, then 10 timed runs; min, median, and ratio use the median in ms.",
+    "benchmarks": [
+      {
+        "name": "fib",
+        "output": "832040",
+        "llvm": {
+          "min": 13.42,
+          "median": 15.26,
+          "times": [
+            15.8,
+            16.05,
+            15.67,
+            14.87,
+            13.42,
+            15.07,
+            13.45,
+            13.49,
+            15.26,
+            16.33
+          ],
+          "output": "832040"
+        },
+        "c": {
+          "min": 11.29,
+          "median": 13.56,
+          "times": [
+            13.56,
+            13.07,
+            14.26,
+            15.01,
+            13.74,
+            12.93,
+            11.29,
+            11.76,
+            18.51,
+            12.27
+          ],
+          "output": "832040"
+        },
+        "ratio": 1.13
+      },
+      {
+        "name": "sum",
+        "output": "3749999775000003",
+        "llvm": {
+          "min": 72.91,
+          "median": 76.81,
+          "times": [
+            79.53,
+            77.39,
+            73.32,
+            73.04,
+            76.81,
+            80.17,
+            82.64,
+            75.19,
+            72.91,
+            74.6
+          ],
+          "output": "3749999775000003"
+        },
+        "c": {
+          "min": 69.51,
+          "median": 74.36,
+          "times": [
+            70.69,
+            69.51,
+            73.76,
+            83.09,
+            74.36,
+            76.52,
+            74.35,
+            77.83,
+            75.89,
+            73.34
+          ],
+          "output": "3749999775000003"
+        },
+        "ratio": 1.03
+      },
+      {
+        "name": "sieve",
+        "output": "78498",
+        "llvm": {
+          "min": 22.51,
+          "median": 29.5,
+          "times": [
+            28.34,
+            30.71,
+            30.9,
+            56.45,
+            26.49,
+            29.5,
+            51.13,
+            25.08,
+            26.36,
+            22.51
+          ],
+          "output": "78498"
+        },
+        "c": {
+          "min": 15.84,
+          "median": 16.79,
+          "times": [
+            18.1,
+            16.48,
+            16.17,
+            16.79,
+            17.32,
+            15.84,
+            17.07,
+            16.68,
+            16.89,
+            16.18
+          ],
+          "output": "78498"
+        },
+        "ratio": 1.76
+      },
+      {
+        "name": "sieve_prealloc",
+        "output": "78498",
+        "llvm": {
+          "min": 110.21,
+          "median": 119.34,
+          "times": [
+            119.34,
+            117.48,
+            132.16,
+            113.7,
+            124.86,
+            110.21,
+            112.68,
+            119.23,
+            131.8,
+            128.32
+          ],
+          "output": "78498"
+        },
+        "c": {
+          "min": 42.33,
+          "median": 45.9,
+          "times": [
+            45.29,
+            45.69,
+            45.9,
+            45.45,
+            43.03,
+            47.21,
+            42.33,
+            48.65,
+            47.09,
+            49.08
+          ],
+          "output": "78498"
+        },
+        "ratio": 2.6
+      }
+    ]
+  }
 }

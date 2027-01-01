@@ -459,20 +459,31 @@ edition gives E170 and names the compiler version that supports it.
 ## 18. Typed IR and the LLVM path (experimental)
 
 `noctis build FILE --emit ir` prints the typed IR. `--emit llvm` prints LLVM IR text for the
-core scalar subset (whole numbers, decimals, booleans, arithmetic, comparisons, `if`, `while`,
-`for a..b`, direct calls). Strings, lists, structs, classes and built-in calls are not lowered
-yet; they give E160.
+supported subset: whole numbers, decimals, booleans, text, lists of these, arithmetic,
+comparisons, `if`, `while`, `for a..b`, `for x in list`, direct calls, `print`/`println`,
+`len`, `str(x)`, text `+` joins, list index read and write, `push` and `pop`.
+
+The LLVM module calls libc `printf` with format strings in the module. Text joins, number
+formatting and list storage come from a small C runtime shim compiled with the program.
+Structs, classes, enums, methods, `assert`, `fail`, `defer`, `arena`, and printing a whole
+list are not lowered; they give E160.
 
 Default `noctis build` uses the LLVM path when `clang` or `llc` exists and the program lowers.
-Otherwise it falls back to C. The build line names the backend. Here neither `clang` nor `llc`
-is installed:
+Otherwise it falls back to C. The build line names the backend. With clang 18 installed:
 
 ```text
-$ noctis build examples/hello.noct -o hello
-built hello (C backend)
-$ noctis build examples/hello.noct --target llvm -o hello
-noctis: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them
+$ noctis build examples/greet.noct -o greet
+built greet (LLVM backend)
+$ ./greet
+hi Night
+$ noctis build examples/greet.noct --target c -o greet_c
+built greet_c (C backend)
 ```
+
+Without `clang` or `llc`, `--target llvm` exits 1 with
+`noctis: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them`.
+The CI workflow `llvm-check.yml` installs clang and llvm on ubuntu-latest and runs
+`compiler/test/llvm.test.mjs`. That test file skips cleanly when clang is absent.
 
 `noctis build examples/hello.noct --emit ir` starts with:
 

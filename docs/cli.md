@@ -127,15 +127,18 @@ Flags:
 - `--opt 0-3`: gcc optimisation level. Default is 0. Use `--opt 2` for release
   builds and benchmarks.
 - `--emit c`: write the generated C instead of building.
-- `--emit llvm`: write LLVM IR text for the core scalar subset instead of building.
-  Strings, lists, structs, classes and built-in calls give E160.
+- `--emit llvm`: write LLVM IR text instead of building. The LLVM path covers scalars, text
+  (`print`/`println`, `len`, `str(x)`, literals, `+` joins, `==`/`!=`), and lists of
+  `i64`/`f64`/`bool`/`str` (index read and write, `push`, `pop`, `len`, `for x in list`).
+  Other features give E160. Text and list helpers come from a small C runtime shim
+  (`compiler/src/runtime_llvm.ts`) that `build` compiles and links with the module.
 - `--emit ir`: write the typed IR as text instead of building.
 - `--target llvm`: force the LLVM path. If `clang` and `llc` are both missing it prints
   `noctis: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them`
-  and exits 1.
-- Default `build` uses the LLVM path when `clang` or `llc` exists and the program lowers;
-  otherwise it falls back to C. The `built` line names the backend (`C backend` or
-  `LLVM backend`).
+  and exits 1. If the program uses an unsupported feature it prints E160 and exits 1.
+- `--target c`: force the C backend. Default `build` uses the LLVM path when `clang` or `llc`
+  exists and the program lowers; otherwise it falls back to C. The `built` line names the
+  backend (`C backend` or `LLVM backend`).
 - `--target wasm`: write a WebAssembly module for the supported subset.
 
   ```text

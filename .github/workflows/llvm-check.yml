@@ -1,0 +1,29 @@
+name: LLVM check
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install clang and llvm
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build compiler
+        run: npm run build:compiler
+      - name: LLVM build, run, and benchmarks
+        run: node --test compiler/test/llvm.test.mjs
+      - name: Show the measured table
+        if: always()
+        run: sed -n '/llvm-backend:start/,/llvm-backend:end/p' benchmarks/RESULTS.md || true

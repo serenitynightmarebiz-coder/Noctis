@@ -87,11 +87,21 @@ paths, game helpers (Vec2/Vec3, input, audio, window, UI).
 
 - `edition 0.1` files compile and run, and the suite covers two stability programs.
   Only one deprecation warning exists today: W010, the string form of `fail`.
-- The typed IR is built for every checked program. The LLVM IR emitter covers core
-  scalars only. Strings, lists, structs, classes and built-in calls give E160 and the
-  build falls back to C.
-- No LLVM native build was verified on the build machine: `clang` and `llc` are not
-  installed. No benchmarks exist for the LLVM path.
+- The typed IR is built for every checked program. The LLVM IR emitter covers scalars,
+  `print`/`println`, text literals and `+` joins, `len`, `str(x)`, text `==`/`!=`, and
+  lists of `i64`/`f64`/`bool`/`str` with index read and write, `push`, `pop`, `len`, and
+  `for x in list`. Structs, classes, enums, methods, `assert`, `fail`, `defer`, `unchecked`,
+  `arena`, string indexing, printing a whole list, extern calls, and types outside this list
+  give E160 and the build falls back to C.
+- The LLVM path links a small C runtime shim for text and lists. It uses malloc and does not
+  free. The C runtime options (`NOCTIS_GC_STRESS`, `NOCTIS_GC_STATS`, `NOCTIS_TIME_REPORT`,
+  arena) apply to C builds only. `--target c` forces the C backend.
+- LLVM builds were checked with clang 18.1.3 (Ubuntu 24.04) and run in the `llvm-check.yml`
+  workflow on ubuntu-latest. That workflow measures the four benchmarks on both backends; the
+  table is in `benchmarks/RESULTS.md` under "LLVM backend". In the measured run LLVM was
+  slower on all four: fib 1.22x, sum 1.08x, sieve 1.18x, sieve_prealloc 2.68x (LLVM median / C median).
+  sieve_prealloc is slower because list access goes through runtime helper calls that clang
+  does not inline across the module and the shim.
 - `noctis migrate` reports the supported editions only. It has no `--to` rewrite rules
   yet, so bidirectional migration is future work.
 - Interfaces with default methods, error values, generics, maps, JSON, dates, regex and

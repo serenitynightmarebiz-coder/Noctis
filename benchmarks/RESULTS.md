@@ -20,3 +20,18 @@ Method:
 - Note: rustc was not found on this machine; Rust numbers are absent, not estimated.
 - Note: sieve_prealloc is a fairness note: it runs the sieve 10 times on storage allocated once before the rounds. Noctis has no reserve, so it fills the list once before the rounds and reinitialises it each round; C allocates one malloc'd array. It isolates sieve work from list growth cost.
 - Note: In-process timing covers code inside main; in Noctis it starts after runtime init. It is not comparable to the external column for very short runs because timer overhead is included.
+
+<!-- llvm-backend:start -->
+## LLVM backend
+
+Measured on 2027-01-01T19:21:08.195Z with Node v24.22.1 and Ubuntu clang version 18.1.3 (1ubuntu1).
+LLVM: `noctis build --target llvm` (typed IR to LLVM IR, then clang -O2 with the runtime shim). C: `noctis build --target c` (generated C, gcc -O2).
+Wall clock around the whole process, including startup: one warm-up run, then 10 timed runs. Min and median in ms. The ratio is LLVM median divided by C median; values above 1.00x mean LLVM is slower.
+
+| Benchmark | LLVM external (min / median ms) | C external (min / median ms) | LLVM / C | Output |
+|---|---|---|---|---|
+| fib | 13.42 / 15.26 | 11.29 / 13.56 | 1.13x | `832040` |
+| sum | 72.91 / 76.81 | 69.51 / 74.36 | 1.03x | `3749999775000003` |
+| sieve | 22.51 / 29.5 | 15.84 / 16.79 | 1.76x | `78498` |
+| sieve_prealloc | 110.21 / 119.34 | 42.33 / 45.9 | 2.60x | `78498` |
+<!-- llvm-backend:end -->

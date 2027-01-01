@@ -11,6 +11,7 @@ import { parse } from "./parser.ts";
 import { analyze } from "./sema.ts";
 import { generateC } from "./codegen_c.ts";
 import { generateWasm } from "./codegen_wasm.ts";
+import { LLVM_RUNTIME_C } from "./runtime_llvm.ts";
 import { loadProject, projectHash, sha256 } from "./project.ts";
 import { LANGUAGE, VERSION, EDITION, FILE_EXT, CLI_NAME } from "./brand.ts";
 import { GUIDE } from "./guide.ts";
@@ -409,9 +410,15 @@ function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt:
   const dir = mkdtempSync(join(tmpdir(), "noctis-llvm-"));
   try {
     const llPath = join(dir, "module.ll");
+    const rtPath = join(dir, "runtime_llvm.c");
     writeFileSync(llPath, llSrc);
+    writeFileSync(rtPath, LLVM_RUNTIME_C);
     if (tools.clang) {
-      const r = spawnSync(tools.clang, ["-x", "ir", `-O${opt}`, llPath, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      const r = spawnSync(
+        tools.clang,
+        ["-x", "ir", llPath, "-x", "c", rtPath, `-O${opt}`, ...linkFiles, "-o", outPath, "-lm"],
+        { encoding: "utf8" },
+      );
       if (r.status !== 0) return { ok: false, error: (r.stderr || "clang failed").trim(), tool: "clang" };
       return { ok: true, error: "", tool: "clang" };
     }
@@ -419,7 +426,7 @@ function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt:
       const objPath = join(dir, "module.o");
       const r1 = spawnSync(tools.llc, ["-filetype=obj", `-O${opt}`, llPath, "-o", objPath], { encoding: "utf8" });
       if (r1.status !== 0) return { ok: false, error: (r1.stderr || "llc failed").trim(), tool: "llc" };
-      const r2 = spawnSync("gcc", [objPath, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      const r2 = spawnSync("gcc", [objPath, rtPath, `-O${opt}`, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
       if (r2.status !== 0) return { ok: false, error: (r2.stderr || "gcc failed").trim(), tool: "llc" };
       return { ok: true, error: "", tool: "llc" };
     }
@@ -432,7 +439,7 @@ function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt:
 function buildOrRun(args: string[], runAfter: boolean): number {
   let out = "";
   let emit: "c" | "llvm" | "ir" | null = null;
-  let target: "c" | "wasm" | "llvm" = "c";
+  let target: "c" | "wasm" | "llvm" | null = null;
   let testMode = false;
   let lib = false;
   let json = false;
@@ -556,7 +563,7 @@ function buildOrRun(args: string[], runAfter: boolean): number {
   }
   if (dest.includes("/") || dest.includes("\\")) mkdirSync(dirname(dest), { recursive: true });
 
-  const useLlvm = llvmAvailable && lower.ok && !testMode && !lib;
+  const useLlvm = target === "llvm" ? lower.ok : target !== "c" && llvmAvailable && lower.ok && !testMode && !lib;
   if (useLlvm) {
     const lb = buildWithLlvm(lower.ll, dest, linkFiles, opt);
     if (!lb.ok) {
