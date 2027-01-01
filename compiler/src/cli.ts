@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
-import { compile } from "./index.ts";
+import { compile, buildTypedIr, formatIr, lowerToLlvm } from "./index.ts";
 import { parse } from "./parser.ts";
 import { analyze } from "./sema.ts";
 import { generateC } from "./codegen_c.ts";
@@ -396,10 +396,43 @@ function cmdTest(args: string[]): number {
 
 // ---------- build / run ----------
 
+function findLlvmTool(): { clang: string | null; llc: string | null } {
+  const ok = (cmd: string): boolean => {
+    const r = spawnSync(cmd, ["--version"], { stdio: "ignore" });
+    return r.status === 0;
+  };
+  return { clang: ok("clang") ? "clang" : null, llc: ok("llc") ? "llc" : null };
+}
+
+function buildWithLlvm(llSrc: string, outPath: string, linkFiles: string[], opt: number): { ok: boolean; error: string; tool: string } {
+  const tools = findLlvmTool();
+  const dir = mkdtempSync(join(tmpdir(), "noctis-llvm-"));
+  try {
+    const llPath = join(dir, "module.ll");
+    writeFileSync(llPath, llSrc);
+    if (tools.clang) {
+      const r = spawnSync(tools.clang, ["-x", "ir", `-O${opt}`, llPath, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      if (r.status !== 0) return { ok: false, error: (r.stderr || "clang failed").trim(), tool: "clang" };
+      return { ok: true, error: "", tool: "clang" };
+    }
+    if (tools.llc) {
+      const objPath = join(dir, "module.o");
+      const r1 = spawnSync(tools.llc, ["-filetype=obj", `-O${opt}`, llPath, "-o", objPath], { encoding: "utf8" });
+      if (r1.status !== 0) return { ok: false, error: (r1.stderr || "llc failed").trim(), tool: "llc" };
+      const r2 = spawnSync("gcc", [objPath, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      if (r2.status !== 0) return { ok: false, error: (r2.stderr || "gcc failed").trim(), tool: "llc" };
+      return { ok: true, error: "", tool: "llc" };
+    }
+    return { ok: false, error: "LLVM tools (clang or llc) are not installed.", tool: "" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function buildOrRun(args: string[], runAfter: boolean): number {
   let out = "";
-  let emitC = false;
-  let target: "c" | "wasm" = "c";
+  let emit: "c" | "llvm" | "ir" | null = null;
+  let target: "c" | "wasm" | "llvm" = "c";
   let testMode = false;
   let lib = false;
   let json = false;
@@ -414,13 +447,14 @@ function buildOrRun(args: string[], runAfter: boolean): number {
     if (a === "--") { sawDashDash = true; continue; }
     if (a === "-o" || a === "--out") { out = args[++i] ?? ""; continue; }
     if (a === "--emit") {
-      if (args[i + 1] === "c") { emitC = true; i++; }
-      else { process.stderr.write(`${CLI_NAME}: --emit supports only \`c\` in 0.1\n`); return 2; }
+      const v = args[++i] ?? "";
+      if (v === "c" || v === "llvm" || v === "ir") emit = v;
+      else { process.stderr.write(`${CLI_NAME}: --emit must be c, llvm, or ir\n`); return 2; }
       continue;
     }
     if (a === "--target") {
       const t = args[++i];
-      if (t !== "c" && t !== "wasm") { process.stderr.write(`${CLI_NAME}: --target must be c or wasm\n`); return 2; }
+      if (t !== "c" && t !== "wasm" && t !== "llvm") { process.stderr.write(`${CLI_NAME}: --target must be c, wasm, or llvm\n`); return 2; }
       target = t;
       continue;
     }
@@ -469,14 +503,36 @@ function buildOrRun(args: string[], runAfter: boolean): number {
     return 0;
   }
 
-  const cgen = generateC(project.program, sema, { file: project.entry, testMode });
-  const all = [...diagnostics, ...cgen.diagnostics];
-  if (hasErrors(all)) {
-    if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all }, null, 2) + "\n");
-    else printDiags(all);
+  const ir = buildTypedIr(project.program, sema);
+  const lower = lowerToLlvm(ir, { file: project.entry });
+  const llvmTools = findLlvmTool();
+  const llvmAvailable = !!(llvmTools.clang || llvmTools.llc);
+
+  if (emit === "ir") {
+    process.stdout.write(formatIr(ir));
+    return 0;
+  }
+  if (emit === "llvm") {
+    if (!lower.ok) {
+      if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: lower.diagnostics }, null, 2) + "\n");
+      else printDiags(lower.diagnostics);
+      return 1;
+    }
+    process.stdout.write(lower.ll);
+    return 0;
+  }
+  if (target === "llvm" && !llvmAvailable) {
+    process.stderr.write(`${CLI_NAME}: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them\n`);
     return 1;
   }
-  if (emitC) {
+  if (emit === "c") {
+    const cgen = generateC(project.program, sema, { file: project.entry, testMode });
+    const all = [...diagnostics, ...cgen.diagnostics];
+    if (hasErrors(all)) {
+      if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all }, null, 2) + "\n");
+      else printDiags(all);
+      return 1;
+    }
     process.stdout.write(cgen.code);
     return 0;
   }
@@ -499,6 +555,38 @@ function buildOrRun(args: string[], runAfter: boolean): number {
     dest = basename(entry).replace(/\.noct$/, "") || "a.out";
   }
   if (dest.includes("/") || dest.includes("\\")) mkdirSync(dirname(dest), { recursive: true });
+
+  const useLlvm = llvmAvailable && lower.ok && !testMode && !lib;
+  if (useLlvm) {
+    const lb = buildWithLlvm(lower.ll, dest, linkFiles, opt);
+    if (!lb.ok) {
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+      process.stderr.write(`${CLI_NAME}: ${lb.error}\n`);
+      return 1;
+    }
+    if (runAfter) {
+      const r = spawnSync(dest, programArgs, { stdio: "inherit", env: process.env });
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+      return r.status ?? 1;
+    }
+    if (json) process.stdout.write(JSON.stringify({ ok: true, out: dest, backend: "llvm", tool: lb.tool }) + "\n");
+    else process.stdout.write(`built ${dest} (LLVM backend)\n`);
+    return 0;
+  }
+  if (target === "llvm") {
+    if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: lower.diagnostics }, null, 2) + "\n");
+    else printDiags(lower.diagnostics);
+    return 1;
+  }
+
+  const cgen = generateC(project.program, sema, { file: project.entry, testMode });
+  const all = [...diagnostics, ...cgen.diagnostics];
+  if (hasErrors(all)) {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+    if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all }, null, 2) + "\n");
+    else printDiags(all);
+    return 1;
+  }
   const built = buildNative(cgen.code, dest, linkFiles, opt);
   if (!built.ok) {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
@@ -510,8 +598,8 @@ function buildOrRun(args: string[], runAfter: boolean): number {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     return r.status ?? 1;
   }
-  if (json) process.stdout.write(JSON.stringify({ ok: true, out: dest }) + "\n");
-  else process.stdout.write(`built ${dest}\n`);
+  if (json) process.stdout.write(JSON.stringify({ ok: true, out: dest, backend: "c" }) + "\n");
+  else process.stdout.write(`built ${dest} (C backend)\n`);
   return 0;
 }
 
@@ -811,6 +899,7 @@ const EXPLAIN: Record<string, { title: string; body: string }> = {
   E097: { title: "An operator token is not supported.", body: "Example: `operator << (other: T) -> T`.\nFix: supported operators: + - * / % == != < <= > >=." },
   E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
   E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
+  E160: { title: "The LLVM backend does not support this feature yet.", body: "Fix: build with the C backend (`--target c`) or use `--emit c`." },
   W001: { title: "A local variable is never used.", body: "Reported by `noctis lint`.\nFix: remove the variable, or use it. Names that start with `_` are ignored." },
 };
 
@@ -885,7 +974,7 @@ usage: ${CLI_NAME} <command> [options]
   new <name> [--template cli|game|web]   create a project
   check [files] [--json] [--lint]        check code; reuses .noctis/cache.json
   test [files] [--json] [--force]        run tests; skips tests that cannot have changed
-  build <file> [-o out] [--emit c] [--target c|wasm] [--opt 0-3] [--lib] [--link file.c]
+  build <file> [-o out] [--emit c|llvm|ir] [--target c|wasm|llvm] [--opt 0-3] [--lib] [--link file.c]
   run <file> [-- args...]                build and run
   fmt [files] [--check]                  trim trailing spaces and extra blank lines
   lint [files] [--json]                  check and report unused variables

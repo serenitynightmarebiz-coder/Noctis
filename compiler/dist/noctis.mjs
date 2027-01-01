@@ -1308,11 +1308,11 @@ var Sema = class {
   }
   finalizeSigs() {
     const done = /* @__PURE__ */ new Set();
-    const fix = (sig) => {
-      if (done.has(sig)) return;
-      done.add(sig);
-      for (let i = 0; i < sig.params.length; i++) if (sig.params[i] === UNKNOWN) sig.params[i] = "i64";
-      if (sig.returnType === UNKNOWN) sig.returnType = "void";
+    const fix = (sig2) => {
+      if (done.has(sig2)) return;
+      done.add(sig2);
+      for (let i = 0; i < sig2.params.length; i++) if (sig2.params[i] === UNKNOWN) sig2.params[i] = "i64";
+      if (sig2.returnType === UNKNOWN) sig2.returnType = "void";
     };
     for (const f of this.funcs.values()) fix(f);
     for (const w of this.methodWork) fix(w.info);
@@ -1393,12 +1393,12 @@ var Sema = class {
       });
     }
     for (const t of this.tests) {
-      const sig = { params: [], returnType: "void" };
+      const sig2 = { params: [], returnType: "void" };
       this.analyzeFn({
         kind: "test",
         owner: "",
         name: `test "${t.name}"`,
-        sig,
+        sig: sig2,
         paramDecls: [],
         lenient: true,
         needs: [],
@@ -2707,6 +2707,14 @@ static NStr *n_from_bool(bool v) { return n_str_lit(v ? "true" : "false"); }
 static int64_t n_parse_i64(NStr *s) { return strtoll(s ? s->data : "", NULL, 10); }
 static double n_parse_f64(NStr *s) { return strtod(s ? s->data : "", NULL); }
 static void n_fail_str(NStr *s) { n_fail(s ? s->data : "(no message)"); }
+static inline int64_t n_div_i64(int64_t a, int64_t b) {
+  if (b == 0) n_fail("division by zero");
+  return a / b;
+}
+static inline int64_t n_mod_i64(int64_t a, int64_t b) {
+  if (b == 0) n_fail("modulo by zero");
+  return a % b;
+}
 static void n_assert_fail(const char *file, int line, NStr *msg) {
   if (msg) fprintf(stderr, "noctis: assertion failed at %s:%d: %s\n", file, line, msg->data);
   else fprintf(stderr, "noctis: assertion failed at %s:%d\n", file, line);
@@ -3823,10 +3831,10 @@ var CGen = class {
       const d = fn.decl;
       const ret = this.ownType(fn.returnType);
       const params = d.params.map((p, i) => `${this.ownType(fn.params[i] ?? "i64")} p_${p.name}`);
-      const sig = `(${params.length ? params.join(", ") : "void"})`;
-      if (d.isExtern) this.emit(`extern ${ret} ${this.fnCName(d)}${sig};`);
-      else if (d.isExport) this.emit(`${ret} ${this.fnCName(d)}${sig};`);
-      else this.emit(`static ${ret} ${this.fnCName(d)}${sig};`);
+      const sig2 = `(${params.length ? params.join(", ") : "void"})`;
+      if (d.isExtern) this.emit(`extern ${ret} ${this.fnCName(d)}${sig2};`);
+      else if (d.isExport) this.emit(`${ret} ${this.fnCName(d)}${sig2};`);
+      else this.emit(`static ${ret} ${this.fnCName(d)}${sig2};`);
     }
     for (const w of this.ownMethods()) {
       const ret = w.m.name === "new" ? "void" : this.ownType(w.m.returnType);
@@ -3911,7 +3919,7 @@ var CGen = class {
     const hasSelf = m.decl.params.length > 0 && m.decl.params[0].name === "self";
     const declParams = hasSelf ? m.decl.params.slice(1) : m.decl.params;
     const params = ["self"];
-    const sig = this.methodParamsC(kind, owner, m);
+    const sig2 = this.methodParamsC(kind, owner, m);
     const paramRoots = [];
     declParams.forEach((p, i) => {
       const ty = m.params[i] ?? "i64";
@@ -3923,7 +3931,7 @@ var CGen = class {
     const retTy = m.name === "new" ? "void" : m.returnType;
     this.cur = { retTy, selfOwner: owner, selfKind: kind, name: m.name, file: this.opts.file ?? "<input>", isTest: false };
     this.curAlloc = true;
-    this.emit(`static ${this.ownType(retTy)} ${this.methodCName(m)}(${sig.join(", ")}) {`);
+    this.emit(`static ${this.ownType(retTy)} ${this.methodCName(m)}(${sig2.join(", ")}) {`);
     this.ind++;
     if (kind === "class") this.emit(`N_ROOT(${this.fresh("root")}, self);`);
     else for (const p of this.gcLeafPaths(owner, "self", "->")) this.emit(`N_ROOT(${this.fresh("root")}, ${p});`);
@@ -4734,6 +4742,10 @@ var CGen = class {
         return op === "==" ? eq : `(!${eq})`;
       }
       return `((${l}) ${op} (${r}))`;
+    }
+    if ((op === "/" || op === "%") && lt !== "f64" && rt !== "f64") {
+      const fn = op === "/" ? "n_div_i64" : "n_mod_i64";
+      return `${fn}((int64_t)(${l}), (int64_t)(${r}))`;
     }
     const numeric = lt === "f64" || rt === "f64";
     if (numeric) {
@@ -5687,6 +5699,817 @@ var EDITION = "2027";
 var FILE_EXT = ".noct";
 var CLI_NAME = "noctis";
 
+// compiler/src/ir.ts
+function memoryModeOf(sema) {
+  const a = sema.settings.allocator;
+  if (a === "default") return "gc";
+  return a;
+}
+function tyOf(e, sema) {
+  return sema.exprTy.get(e) ?? "?";
+}
+function buildTypedIr(program, sema) {
+  const memoryMode = memoryModeOf(sema);
+  const mod = {
+    edition: EDITION,
+    memoryMode,
+    structs: [],
+    classes: [],
+    enums: [],
+    functions: [],
+    tests: []
+  };
+  const lowerBlock = (b) => ({ stmts: b.stmts.map(lowerStmt) });
+  const lowerStmt = (s) => {
+    switch (s.kind) {
+      case "let":
+        return {
+          kind: "let",
+          name: s.name,
+          ty: s.ty ?? (s.value ? tyOf(s.value, sema) : "?"),
+          init: s.value ? lowerExpr(s.value) : null,
+          isConst: s.isConst,
+          loc: s.loc
+        };
+      case "assign":
+        return { kind: "assign", target: lowerExpr(s.target), op: s.op, value: lowerExpr(s.value), loc: s.loc };
+      case "expr":
+        return { kind: "expr", expr: lowerExpr(s.expr), loc: s.loc };
+      case "return":
+        return { kind: "return", value: s.value ? lowerExpr(s.value) : null, loc: s.loc };
+      case "if":
+        return {
+          kind: "if",
+          cond: lowerExpr(s.cond),
+          then: lowerBlock(s.then),
+          else: s.else ? s.else.kind === "block" ? lowerBlock(s.else) : { stmts: [lowerStmt(s.else)] } : null,
+          loc: s.loc
+        };
+      case "while":
+        return { kind: "while", cond: lowerExpr(s.cond), body: lowerBlock(s.body), loc: s.loc };
+      case "forRange":
+        return { kind: "forRange", name: s.varName, start: lowerExpr(s.start), end: lowerExpr(s.end), body: lowerBlock(s.body), loc: s.loc };
+      case "forEach": {
+        const it = lowerExpr(s.iterable);
+        const elemTy = tyIsList(it.ty) ? tyListElem(it.ty) : "?";
+        return { kind: "forEach", name: s.varName, iterable: it, elemTy, body: lowerBlock(s.body), loc: s.loc };
+      }
+      case "break":
+        return { kind: "break", loc: s.loc };
+      case "continue":
+        return { kind: "continue", loc: s.loc };
+      case "fail":
+        return { kind: "fail", value: s.value ? lowerExpr(s.value) : null, loc: s.loc };
+      case "block":
+        return { kind: "block", body: lowerBlock(s.body), loc: s.loc };
+      case "defer":
+        return { kind: "defer", stmt: lowerStmt(s.stmt), loc: s.loc };
+      case "unchecked":
+        return { kind: "unchecked", body: lowerBlock(s.body), loc: s.loc };
+      case "arena":
+        return { kind: "arena", name: s.name, body: lowerBlock(s.body), loc: s.loc };
+    }
+  };
+  const lowerExpr = (e) => {
+    const ty = tyOf(e, sema);
+    switch (e.kind) {
+      case "int":
+        return { kind: "int", value: e.value, ty, loc: e.loc };
+      case "float":
+        return { kind: "float", value: e.value, ty, loc: e.loc };
+      case "str":
+        return { kind: "str", value: e.value, ty, loc: e.loc };
+      case "bool":
+        return { kind: "bool", value: e.value, ty, loc: e.loc };
+      case "ident": {
+        const r = sema.identRes.get(e);
+        const rt = r && (r.kind === "local" || r.kind === "self" || r.kind === "selfField") ? r.ty : ty;
+        return { kind: "local", name: e.name, ty: rt, loc: e.loc };
+      }
+      case "member": {
+        const r = sema.memberRes.get(e);
+        let resolved = "unknown";
+        if (r) {
+          if (r.kind === "field") resolved = "field";
+          else if (r.kind === "prop") resolved = "prop";
+          else if (r.kind === "lenProp") resolved = "len";
+          else if (r.kind === "enumVariant") resolved = "enumVariant";
+          else if (r.kind === "ns") resolved = "namespace";
+        }
+        return { kind: "member", object: lowerExpr(e.object), name: e.name, ty, resolved, loc: e.loc };
+      }
+      case "call": {
+        const r = sema.callRes.get(e);
+        let name = "?";
+        let resolved = "unknown";
+        let callee = null;
+        if (r) {
+          if (r.kind === "func") {
+            name = r.name;
+            resolved = "func";
+          } else if (r.kind === "builtin") {
+            name = r.name;
+            resolved = "builtin";
+          } else if (r.kind === "ctor") {
+            name = r.cls;
+            resolved = "ctor";
+          } else if (r.kind === "method") {
+            name = `${r.owner}.${r.method}`;
+            resolved = "method";
+          } else if (r.kind === "strMethod") {
+            name = `str.${r.method}`;
+            resolved = "strMethod";
+          } else if (r.kind === "listMethod") {
+            name = `list.${r.method}`;
+            resolved = "listMethod";
+          }
+        }
+        if (e.callee.kind === "member") callee = lowerExpr(e.callee);
+        return { kind: "call", name, resolved, callee, args: e.args.map(lowerExpr), ty, loc: e.loc };
+      }
+      case "index":
+        return { kind: "index", object: lowerExpr(e.object), index: lowerExpr(e.index), ty, loc: e.loc };
+      case "binary":
+        return { kind: "binary", op: e.op, left: lowerExpr(e.left), right: lowerExpr(e.right), ty, loc: e.loc };
+      case "unary":
+        return { kind: "unary", op: e.op, expr: lowerExpr(e.expr), ty, loc: e.loc };
+      case "structInit":
+        return { kind: "structInit", name: e.name, fields: e.fields.map((f) => ({ name: f.name, value: lowerExpr(f.value) })), ty, loc: e.loc };
+      case "array":
+        return { kind: "array", items: e.items.map(lowerExpr), ty, loc: e.loc };
+    }
+  };
+  const lowerParam = (p) => ({
+    name: p.name,
+    ty: p.ty ?? "?",
+    isMut: p.isMut,
+    isMove: p.isMove
+  });
+  const lowerFunc = (d, isMethod, owner) => {
+    const info = !isMethod && !owner ? sema.funcs.get(d.name) : void 0;
+    return {
+      name: d.name,
+      params: d.params.map(lowerParam),
+      returnType: info?.returnType ?? d.returnType ?? "void",
+      needs: [...info?.needs ?? d.needs ?? []],
+      fails: [...info?.fails ?? d.fails ?? []],
+      memoryMode,
+      lenient: info?.lenient ?? !d.strict,
+      isMethod,
+      isExtern: d.isExtern,
+      isExport: d.isExport,
+      owner,
+      body: lowerBlock(d.body),
+      loc: d.loc
+    };
+  };
+  for (const d of program.decls) {
+    switch (d.kind) {
+      case "func":
+        mod.functions.push(lowerFunc(d, false, null));
+        break;
+      case "struct": {
+        const info = sema.structs.get(d.name);
+        mod.structs.push({
+          name: d.name,
+          fields: (info?.fields ?? []).map((f) => ({ name: f.name, ty: f.ty })),
+          methods: info?.methodOrder ?? d.methods.map((m) => m.name)
+        });
+        for (const m of d.methods) mod.functions.push(lowerFunc(m, true, d.name));
+        break;
+      }
+      case "class": {
+        const info = sema.classes.get(d.name);
+        mod.classes.push({
+          name: d.name,
+          parent: d.extends,
+          fields: (info?.fields ?? []).map((f) => ({ name: f.name, ty: f.ty })),
+          methods: d.methods.map((m) => m.name)
+        });
+        for (const m of d.methods) mod.functions.push(lowerFunc(m, true, d.name));
+        break;
+      }
+      case "enum":
+        mod.enums.push({ name: d.name, variants: [...d.variants] });
+        break;
+      case "test":
+        mod.tests.push({ name: d.name, body: lowerBlock(d.body), loc: d.loc });
+        break;
+      case "import":
+      case "fileNeeds":
+      case "settings":
+        break;
+    }
+  }
+  return mod;
+}
+function formatIr(mod) {
+  const out = [];
+  out.push(`module edition ${mod.edition} memory ${mod.memoryMode}`);
+  for (const s of mod.structs) {
+    out.push(`struct ${s.name} { ${s.fields.map((f) => `${f.name}: ${f.ty}`).join(", ")} }`);
+  }
+  for (const c of mod.classes) {
+    out.push(`class ${c.name}${c.parent ? ` extends ${c.parent}` : ""} { ${c.fields.map((f) => `${f.name}: ${f.ty}`).join(", ")} }`);
+  }
+  for (const e of mod.enums) out.push(`enum ${e.name} { ${e.variants.join(", ")} }`);
+  for (const f of mod.functions) {
+    const effects = [
+      f.needs.length ? ` needs ${f.needs.join(" ")}` : "",
+      f.fails.length ? ` fails ${f.fails.join(" ")}` : ""
+    ].join("");
+    const ps = f.params.map((p) => `${p.isMut ? "mut " : ""}${p.isMove ? "move " : ""}${p.name}: ${p.ty}`).join(", ");
+    out.push(`fn ${f.owner ? f.owner + "." : ""}${f.name}(${ps}) -> ${f.returnType}${effects} [memory ${f.memoryMode}]${f.isExtern ? " extern" : ""} {`);
+    formatBlock(f.body, 1, out);
+    out.push("}");
+  }
+  for (const t of mod.tests) {
+    out.push(`test "${t.name}" {`);
+    formatBlock(t.body, 1, out);
+    out.push("}");
+  }
+  return out.join("\n") + "\n";
+}
+function formatBlock(b, depth, out) {
+  for (const s of b.stmts) formatStmt(s, depth, out);
+}
+function formatStmt(s, depth, out) {
+  const pad = "  ".repeat(depth);
+  switch (s.kind) {
+    case "let":
+      out.push(`${pad}let ${s.name}: ${s.ty}${s.init ? " = " + formatExpr(s.init) : ""}`);
+      break;
+    case "assign":
+      out.push(`${pad}${formatExpr(s.target)} ${s.op} ${formatExpr(s.value)}`);
+      break;
+    case "expr":
+      out.push(`${pad}${formatExpr(s.expr)}`);
+      break;
+    case "return":
+      out.push(`${pad}return${s.value ? " " + formatExpr(s.value) : ""}`);
+      break;
+    case "if":
+      out.push(`${pad}if ${formatExpr(s.cond)} {`);
+      formatBlock(s.then, depth + 1, out);
+      if (s.else) {
+        out.push(`${pad}} else {`);
+        formatBlock(s.else, depth + 1, out);
+      }
+      out.push(`${pad}}`);
+      break;
+    case "while":
+      out.push(`${pad}while ${formatExpr(s.cond)} {`);
+      formatBlock(s.body, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+    case "forRange":
+      out.push(`${pad}for ${s.name} in ${formatExpr(s.start)}..${formatExpr(s.end)} {`);
+      formatBlock(s.body, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+    case "forEach":
+      out.push(`${pad}for ${s.name}: ${s.elemTy} in ${formatExpr(s.iterable)} {`);
+      formatBlock(s.body, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+    case "break":
+      out.push(`${pad}break`);
+      break;
+    case "continue":
+      out.push(`${pad}continue`);
+      break;
+    case "fail":
+      out.push(`${pad}fail${s.value ? " " + formatExpr(s.value) : ""}`);
+      break;
+    case "block":
+      out.push(`${pad}{`);
+      formatBlock(s.body, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+    case "defer":
+      out.push(`${pad}defer {`);
+      formatStmt(s.stmt, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+    case "unchecked":
+      out.push(`${pad}unchecked {`);
+      formatBlock(s.body, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+    case "arena":
+      out.push(`${pad}arena ${s.name} {`);
+      formatBlock(s.body, depth + 1, out);
+      out.push(`${pad}}`);
+      break;
+  }
+}
+function formatExpr(e) {
+  switch (e.kind) {
+    case "int":
+      return e.value;
+    case "float":
+      return e.value;
+    case "str":
+      return JSON.stringify(e.value);
+    case "bool":
+      return e.value ? "true" : "false";
+    case "local":
+      return e.name;
+    case "member":
+      return `${formatExpr(e.object)}.${e.name}`;
+    case "call":
+      return `${e.name}(${e.args.map(formatExpr).join(", ")})`;
+    case "index":
+      return `${formatExpr(e.object)}[${formatExpr(e.index)}]`;
+    case "binary":
+      return `(${formatExpr(e.left)} ${e.op} ${formatExpr(e.right)})`;
+    case "unary":
+      return `${e.op}${formatExpr(e.expr)}`;
+    case "structInit":
+      return `${e.name} { ${e.fields.map((f) => `${f.name}: ${formatExpr(f.value)}`).join(", ")} }`;
+    case "array":
+      return `[${e.items.map(formatExpr).join(", ")}]`;
+  }
+}
+
+// compiler/src/llvm.ts
+var LLVM_TYPE = { i64: "i64", f64: "double", bool: "i1", void: "void" };
+function coreType(t) {
+  return LLVM_TYPE[t] ?? null;
+}
+function llName(name) {
+  return `@"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+var FnEmitter = class {
+  lines = [];
+  diags;
+  file;
+  tmp = 0;
+  labelN = 0;
+  vars = /* @__PURE__ */ new Map();
+  terminated = false;
+  loops = [];
+  moduleFns;
+  constructor(fn, file, diags, moduleFns) {
+    this.file = file;
+    this.diags = diags;
+    this.moduleFns = moduleFns;
+    void fn;
+  }
+  fail(loc, what) {
+    this.diags.push({
+      code: "E160",
+      severity: "error",
+      message: `The LLVM backend does not support ${what} yet.`,
+      file: this.file,
+      line: loc.line || 1,
+      column: loc.col || 1,
+      phase: "build",
+      fix: "Build with the C backend (`--target c`) or use `--emit c`."
+    });
+  }
+  fresh(prefix) {
+    return `%${prefix}${++this.tmp}`;
+  }
+  label(prefix) {
+    return `${prefix}${++this.labelN}`;
+  }
+  emit(line) {
+    this.lines.push("  " + line);
+  }
+  emitLabel(l) {
+    this.lines.push(l + ":");
+  }
+  emitBlock(b) {
+    for (const s of b.stmts) {
+      if (this.terminated) break;
+      this.emitStmt(s);
+    }
+  }
+  allocVar(name, ty) {
+    const ptr = this.fresh("v_").replace(/^%/, "%v_");
+    const llTy = coreType(ty);
+    this.emit(`${ptr} = alloca ${llTy ?? "i64"}`);
+    const v = { ptr, ty };
+    this.vars.set(name, v);
+    return v;
+  }
+  coerce(v, to) {
+    if (v.ty === to) return v;
+    if (v.ty === "i64" && to === "f64") {
+      const r = this.fresh("t");
+      this.emit(`${r} = sitofp i64 ${v.op} to double`);
+      return { ty: "f64", op: r };
+    }
+    return v;
+  }
+  emitStmt(s) {
+    switch (s.kind) {
+      case "let": {
+        if (!coreType(s.ty)) {
+          this.fail(s.loc, `type \`${s.ty}\``);
+          return;
+        }
+        const v = this.allocVar(s.name, s.ty);
+        if (s.init) {
+          const iv = this.emitExpr(s.init);
+          if (!iv) return;
+          const c = this.coerce(iv, s.ty);
+          this.emit(`store ${coreType(s.ty)} ${c.op}, ptr ${v.ptr}`);
+        }
+        return;
+      }
+      case "assign": {
+        if (s.target.kind !== "local") {
+          this.fail(s.loc, `assignment to ${s.target.kind}`);
+          return;
+        }
+        const v = this.vars.get(s.target.name);
+        if (!v) {
+          this.fail(s.loc, `assignment to unknown name \`${s.target.name}\``);
+          return;
+        }
+        const rv = this.emitExpr(s.value);
+        if (!rv) return;
+        const val = this.coerce(rv, v.ty);
+        if (s.op === "=") {
+          this.emit(`store ${coreType(v.ty)} ${val.op}, ptr ${v.ptr}`);
+          return;
+        }
+        const binop = s.op.endsWith("=") ? s.op.slice(0, -1) : s.op;
+        if (!["+", "-", "*", "/", "%"].includes(binop)) {
+          this.fail(s.loc, `assignment operator \`${s.op}\``);
+          return;
+        }
+        const loaded = this.fresh("t");
+        this.emit(`${loaded} = load ${coreType(v.ty)}, ptr ${v.ptr}`);
+        const res = this.arith(binop, { ty: v.ty, op: loaded }, val, s.loc);
+        if (!res) return;
+        this.emit(`store ${coreType(v.ty)} ${res.op}, ptr ${v.ptr}`);
+        return;
+      }
+      case "expr": {
+        this.emitExpr(s.expr);
+        return;
+      }
+      case "return": {
+        return this.emitReturn(s.value, s.loc);
+      }
+      case "if": {
+        const end = this.label("if_end");
+        const thenL = this.label("if_then");
+        const elseL = this.label("if_else");
+        const c = this.emitExpr(s.cond);
+        if (!c) return;
+        this.emit(`br i1 ${c.op}, label %${thenL}, label %${elseL}`);
+        this.emitLabel(thenL);
+        this.terminated = false;
+        this.emitBlock(s.then);
+        if (!this.terminated) this.emit(`br label %${end}`);
+        this.emitLabel(elseL);
+        this.terminated = false;
+        if (s.else) this.emitBlock(s.else);
+        if (!this.terminated) this.emit(`br label %${end}`);
+        this.emitLabel(end);
+        this.terminated = false;
+        return;
+      }
+      case "while": {
+        const condL = this.label("while_cond");
+        const bodyL = this.label("while_body");
+        const endL = this.label("while_end");
+        this.emit(`br label %${condL}`);
+        this.emitLabel(condL);
+        this.terminated = false;
+        const c = this.emitExpr(s.cond);
+        if (!c) return;
+        this.emit(`br i1 ${c.op}, label %${bodyL}, label %${endL}`);
+        this.emitLabel(bodyL);
+        this.terminated = false;
+        this.loops.push({ brk: endL, cont: condL });
+        this.emitBlock(s.body);
+        this.loops.pop();
+        if (!this.terminated) this.emit(`br label %${condL}`);
+        this.emitLabel(endL);
+        this.terminated = false;
+        return;
+      }
+      case "forRange": {
+        const v = this.allocVar(s.name, "i64");
+        const start = this.emitExpr(s.start);
+        if (!start) return;
+        this.emit(`store i64 ${start.op}, ptr ${v.ptr}`);
+        const condL = this.label("for_cond");
+        const bodyL = this.label("for_body");
+        const incL = this.label("for_inc");
+        const endL = this.label("for_end");
+        this.emit(`br label %${condL}`);
+        this.emitLabel(condL);
+        this.terminated = false;
+        const cur = this.fresh("t");
+        this.emit(`${cur} = load i64, ptr ${v.ptr}`);
+        const end = this.emitExpr(s.end);
+        if (!end) return;
+        const cmp = this.fresh("t");
+        this.emit(`${cmp} = icmp slt i64 ${cur}, ${end.op}`);
+        this.emit(`br i1 ${cmp}, label %${bodyL}, label %${endL}`);
+        this.emitLabel(bodyL);
+        this.terminated = false;
+        this.loops.push({ brk: endL, cont: incL });
+        this.emitBlock(s.body);
+        this.loops.pop();
+        if (!this.terminated) this.emit(`br label %${incL}`);
+        this.emitLabel(incL);
+        this.terminated = false;
+        const inc = this.fresh("t");
+        this.emit(`${inc} = load i64, ptr ${v.ptr}`);
+        const next = this.fresh("t");
+        this.emit(`${next} = add i64 ${inc}, 1`);
+        this.emit(`store i64 ${next}, ptr ${v.ptr}`);
+        this.emit(`br label %${condL}`);
+        this.emitLabel(endL);
+        this.terminated = false;
+        return;
+      }
+      case "break": {
+        const loop = this.loops[this.loops.length - 1];
+        if (!loop) {
+          this.fail(s.loc, "`break` outside a loop");
+          return;
+        }
+        this.emit(`br label %${loop.brk}`);
+        this.terminated = true;
+        return;
+      }
+      case "continue": {
+        const loop = this.loops[this.loops.length - 1];
+        if (!loop) {
+          this.fail(s.loc, "`continue` outside a loop");
+          return;
+        }
+        this.emit(`br label %${loop.cont}`);
+        this.terminated = true;
+        return;
+      }
+      case "block":
+        this.emitBlock(s.body);
+        return;
+      default:
+        this.fail(s.loc, `statement \`${s.kind}\``);
+        return;
+    }
+  }
+  emitReturn(value, loc) {
+    const rt = this.returnType;
+    if (rt === "void") {
+      if (value) {
+        this.emitExpr(value);
+      }
+      this.emit("ret void");
+      this.terminated = true;
+      return;
+    }
+    if (!value) {
+      this.fail(loc, `a bare return in a function that returns \`${rt}\``);
+      return;
+    }
+    const v = this.emitExpr(value);
+    if (!v) return;
+    const c = this.coerce(v, rt);
+    this.emit(`ret ${coreType(rt)} ${c.op}`);
+    this.terminated = true;
+  }
+  returnType = "void";
+  arith(op, l, r, loc) {
+    if (l.ty === "f64" || r.ty === "f64") {
+      if (!coreType(l.ty) || !coreType(r.ty) || l.ty === "bool" || r.ty === "bool") {
+        this.fail(loc, `operator \`${op}\` on these types`);
+        return null;
+      }
+      const lv = this.coerce(l, "f64");
+      const rv = this.coerce(r, "f64");
+      const t2 = this.fresh("t");
+      if (["+", "-", "*", "/", "%"].includes(op)) {
+        const ins = { "+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "%": "frem" }[op];
+        this.emit(`${t2} = ${ins} double ${lv.op}, ${rv.op}`);
+        return { ty: "f64", op: t2 };
+      }
+      if (["==", "!=", "<", "<=", ">", ">="].includes(op)) {
+        const pred = { "==": "oeq", "!=": "one", "<": "olt", "<=": "ole", ">": "ogt", ">=": "oge" }[op];
+        this.emit(`${t2} = fcmp ${pred} double ${lv.op}, ${rv.op}`);
+        return { ty: "bool", op: t2 };
+      }
+      this.fail(loc, `operator \`${op}\``);
+      return null;
+    }
+    if (l.ty === "bool" || r.ty === "bool") {
+      if (op === "==" || op === "!=") {
+        const t2 = this.fresh("t");
+        this.emit(`${t2} = icmp ${op === "==" ? "eq" : "ne"} i1 ${l.op}, ${r.op}`);
+        return { ty: "bool", op: t2 };
+      }
+      if (op === "&&" || op === "||") {
+        const t2 = this.fresh("t");
+        this.emit(`${t2} = ${op === "&&" ? "and" : "or"} i1 ${l.op}, ${r.op}`);
+        return { ty: "bool", op: t2 };
+      }
+      this.fail(loc, `operator \`${op}\` on bool values`);
+      return null;
+    }
+    if (l.ty !== "i64" || r.ty !== "i64") {
+      this.fail(loc, `operator \`${op}\` on these types`);
+      return null;
+    }
+    const t = this.fresh("t");
+    if (["+", "-", "*", "/", "%"].includes(op)) {
+      const ins = { "+": "add", "-": "sub", "*": "mul", "/": "sdiv", "%": "srem" }[op];
+      this.emit(`${t} = ${ins} i64 ${l.op}, ${r.op}`);
+      return { ty: "i64", op: t };
+    }
+    if (["==", "!=", "<", "<=", ">", ">="].includes(op)) {
+      const pred = { "==": "eq", "!=": "ne", "<": "slt", "<=": "sle", ">": "sgt", ">=": "sge" }[op];
+      this.emit(`${t} = icmp ${pred} i64 ${l.op}, ${r.op}`);
+      return { ty: "bool", op: t };
+    }
+    this.fail(loc, `operator \`${op}\``);
+    return null;
+  }
+  emitExpr(e) {
+    switch (e.kind) {
+      case "int":
+        return { ty: "i64", op: e.value };
+      case "float":
+        return { ty: "f64", op: e.value.includes(".") || e.value.includes("e") || e.value.includes("E") ? e.value : e.value + ".0" };
+      case "bool":
+        return { ty: "bool", op: e.value ? "true" : "false" };
+      case "local": {
+        const v = this.vars.get(e.name);
+        if (!v) {
+          this.fail(e.loc, `reference to \`${e.name}\``);
+          return null;
+        }
+        const t = this.fresh("t");
+        this.emit(`${t} = load ${coreType(v.ty)}, ptr ${v.ptr}`);
+        return { ty: v.ty, op: t };
+      }
+      case "binary": {
+        const l = this.emitExpr(e.left);
+        if (!l) return null;
+        const r = this.emitExpr(e.right);
+        if (!r) return null;
+        return this.arith(e.op, l, r, e.loc);
+      }
+      case "unary": {
+        const v = this.emitExpr(e.expr);
+        if (!v) return null;
+        if (e.op === "-") {
+          if (v.ty === "i64") {
+            const t = this.fresh("t");
+            this.emit(`${t} = sub i64 0, ${v.op}`);
+            return { ty: "i64", op: t };
+          }
+          if (v.ty === "f64") {
+            const t = this.fresh("t");
+            this.emit(`${t} = fneg double ${v.op}`);
+            return { ty: "f64", op: t };
+          }
+          this.fail(e.loc, `unary \`-\` on \`${v.ty}\``);
+          return null;
+        }
+        if (e.op === "!") {
+          if (v.ty !== "bool") {
+            this.fail(e.loc, `unary \`!\` on \`${v.ty}\``);
+            return null;
+          }
+          const t = this.fresh("t");
+          this.emit(`${t} = xor i1 ${v.op}, true`);
+          return { ty: "bool", op: t };
+        }
+        this.fail(e.loc, `unary operator \`${e.op}\``);
+        return null;
+      }
+      case "call": {
+        if (e.resolved !== "func") {
+          this.fail(e.loc, `call \`${e.name}\``);
+          return null;
+        }
+        const callee = this.moduleFns.get(e.name);
+        if (!callee) {
+          this.fail(e.loc, `call \`${e.name}\``);
+          return null;
+        }
+        if (!coreType(callee.returnType)) {
+          this.fail(e.loc, `return type \`${callee.returnType}\``);
+          return null;
+        }
+        const argOps = [];
+        const argTys = [];
+        for (let i = 0; i < e.args.length; i++) {
+          const a = this.emitExpr(e.args[i]);
+          if (!a) return null;
+          const p = callee.params[i];
+          const want = p?.ty ?? a.ty;
+          if (!coreType(want)) {
+            this.fail(e.loc, `parameter type \`${want}\``);
+            return null;
+          }
+          const c = this.coerce(a, want);
+          argOps.push(`${coreType(want)} ${c.op}`);
+          argTys.push(coreType(want));
+        }
+        const argList = argOps.join(", ");
+        const retTy = coreType(callee.returnType);
+        if (callee.returnType === "void") {
+          this.emit(`call void ${llName(callee.name)}(${argList})`);
+          return { ty: "void", op: "" };
+        }
+        const t = this.fresh("t");
+        this.emit(`${t} = call ${retTy} ${llName(callee.name)}(${argList})`);
+        return { ty: callee.returnType, op: t };
+      }
+      default:
+        this.fail(e.loc, `expression \`${e.kind}\``);
+        return null;
+    }
+  }
+};
+function sig(fn) {
+  const ret = coreType(fn.returnType) ?? "i64";
+  const ps = fn.params.map((p, i) => `${coreType(p.ty) ?? "i64"} %a${i}`);
+  return `${ret} ${llName(fn.name)}(${ps.join(", ")})`;
+}
+function lowerToLlvm(mod, opts = {}) {
+  const file = opts.file ?? "<input>";
+  const diags = [];
+  const out = [];
+  const byName = /* @__PURE__ */ new Map();
+  for (const f of mod.functions) if (!byName.has(f.name)) byName.set(f.name, f);
+  out.push(`; Noctis typed IR -> LLVM IR (edition ${mod.edition}, memory ${mod.memoryMode})`);
+  out.push(`; Backend: experimental core scalar subset`);
+  out.push("");
+  const declared = /* @__PURE__ */ new Set();
+  for (const fn of mod.functions) {
+    if (!coreType(fn.returnType)) {
+      diags.push({
+        code: "E160",
+        severity: "error",
+        message: `The LLVM backend does not support return type \`${fn.returnType}\` yet.`,
+        file,
+        line: fn.loc.line || 1,
+        column: fn.loc.col || 1,
+        phase: "build",
+        fix: "Build with the C backend (`--target c`) or use `--emit c`."
+      });
+      continue;
+    }
+    for (const p of fn.params) {
+      if (!coreType(p.ty)) {
+        diags.push({
+          code: "E160",
+          severity: "error",
+          message: `The LLVM backend does not support parameter type \`${p.ty}\` yet.`,
+          file,
+          line: fn.loc.line || 1,
+          column: fn.loc.col || 1,
+          phase: "build",
+          fix: "Build with the C backend (`--target c`) or use `--emit c`."
+        });
+      }
+    }
+    if (fn.isExtern) {
+      if (!declared.has(fn.name)) {
+        declared.add(fn.name);
+        const ret = coreType(fn.returnType) ?? "i64";
+        const ps = fn.params.map((p) => coreType(p.ty) ?? "i64").join(", ");
+        out.push(`declare ${ret} ${llName(fn.name)}(${ps})`);
+      }
+      continue;
+    }
+    const em = new FnEmitter(fn, file, diags, byName);
+    em.returnType = fn.returnType;
+    const argLines = [];
+    for (let i = 0; i < fn.params.length; i++) {
+      const p = fn.params[i];
+      const ptr = `%v_a${i}`;
+      em.emit(`${ptr} = alloca ${coreType(p.ty) ?? "i64"}`);
+      em.emit(`store ${coreType(p.ty) ?? "i64"} %a${i}, ptr ${ptr}`);
+      em.vars.set(p.name, { ptr, ty: p.ty });
+      void argLines;
+    }
+    em.emitBlock(fn.body);
+    if (!em.terminated) {
+      if (fn.returnType === "void") em.emit("ret void");
+      else em.emit("unreachable");
+    }
+    out.push(`define ${sig(fn)} {`);
+    out.push("entry:");
+    out.push(...em.lines);
+    out.push("}");
+    out.push("");
+  }
+  return { ok: diags.length === 0, ll: out.join("\n"), diagnostics: diags };
+}
+
 // compiler/src/index.ts
 function hasErrors(diags) {
   return diags.some((d) => d.severity === "error");
@@ -5702,6 +6525,16 @@ function compile(source, options = {}) {
   let diagnostics = [...parsed.diagnostics, ...sema.diags];
   if (hasErrors(diagnostics)) {
     return { ok: false, diagnostics, sema };
+  }
+  if (target === "ir") {
+    const ir = buildTypedIr(parsed.program, sema);
+    return { ok: true, diagnostics, ir, sema };
+  }
+  if (target === "llvm") {
+    const ir = buildTypedIr(parsed.program, sema);
+    const lr = lowerToLlvm(ir, { file });
+    diagnostics = [...diagnostics, ...lr.diagnostics];
+    return { ok: !hasErrors(diagnostics), diagnostics, ir, llvm: lr.ll, sema };
   }
   if (target === "c" || options.testMode) {
     const cgen = generateC(parsed.program, sema, { file, testMode: options.testMode });
@@ -6473,9 +7306,40 @@ ${passed} passed, ${failed} failed, ${skipped} skipped in ${totalMs.toFixed(1)} 
   }
   return anyFail ? 1 : 0;
 }
+function findLlvmTool() {
+  const ok = (cmd2) => {
+    const r = spawnSync(cmd2, ["--version"], { stdio: "ignore" });
+    return r.status === 0;
+  };
+  return { clang: ok("clang") ? "clang" : null, llc: ok("llc") ? "llc" : null };
+}
+function buildWithLlvm(llSrc, outPath, linkFiles, opt) {
+  const tools = findLlvmTool();
+  const dir = mkdtempSync(join(tmpdir(), "noctis-llvm-"));
+  try {
+    const llPath = join(dir, "module.ll");
+    writeFileSync(llPath, llSrc);
+    if (tools.clang) {
+      const r = spawnSync(tools.clang, ["-x", "ir", `-O${opt}`, llPath, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      if (r.status !== 0) return { ok: false, error: (r.stderr || "clang failed").trim(), tool: "clang" };
+      return { ok: true, error: "", tool: "clang" };
+    }
+    if (tools.llc) {
+      const objPath = join(dir, "module.o");
+      const r1 = spawnSync(tools.llc, ["-filetype=obj", `-O${opt}`, llPath, "-o", objPath], { encoding: "utf8" });
+      if (r1.status !== 0) return { ok: false, error: (r1.stderr || "llc failed").trim(), tool: "llc" };
+      const r2 = spawnSync("gcc", [objPath, ...linkFiles, "-o", outPath, "-lm"], { encoding: "utf8" });
+      if (r2.status !== 0) return { ok: false, error: (r2.stderr || "gcc failed").trim(), tool: "llc" };
+      return { ok: true, error: "", tool: "llc" };
+    }
+    return { ok: false, error: "LLVM tools (clang or llc) are not installed.", tool: "" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 function buildOrRun(args, runAfter) {
   let out = "";
-  let emitC = false;
+  let emit = null;
   let target = "c";
   let testMode = false;
   let lib = false;
@@ -6500,11 +7364,10 @@ function buildOrRun(args, runAfter) {
       continue;
     }
     if (a === "--emit") {
-      if (args[i + 1] === "c") {
-        emitC = true;
-        i++;
-      } else {
-        process.stderr.write(`${CLI_NAME}: --emit supports only \`c\` in 0.1
+      const v = args[++i] ?? "";
+      if (v === "c" || v === "llvm" || v === "ir") emit = v;
+      else {
+        process.stderr.write(`${CLI_NAME}: --emit must be c, llvm, or ir
 `);
         return 2;
       }
@@ -6512,8 +7375,8 @@ function buildOrRun(args, runAfter) {
     }
     if (a === "--target") {
       const t = args[++i];
-      if (t !== "c" && t !== "wasm") {
-        process.stderr.write(`${CLI_NAME}: --target must be c or wasm
+      if (t !== "c" && t !== "wasm" && t !== "llvm") {
+        process.stderr.write(`${CLI_NAME}: --target must be c, wasm, or llvm
 `);
         return 2;
       }
@@ -6588,15 +7451,37 @@ function buildOrRun(args, runAfter) {
 `);
     return 0;
   }
-  const cgen = generateC(project.program, sema, { file: project.entry, testMode });
-  const all = [...diagnostics, ...cgen.diagnostics];
-  if (hasErrors2(all)) {
-    if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all }, null, 2) + "\n");
-    else printDiags(all);
+  const ir = buildTypedIr(project.program, sema);
+  const lower = lowerToLlvm(ir, { file: project.entry });
+  const llvmTools = findLlvmTool();
+  const llvmAvailable = !!(llvmTools.clang || llvmTools.llc);
+  if (emit === "ir") {
+    process.stdout.write(formatIr(ir));
+    return 0;
+  }
+  if (emit === "llvm") {
+    if (!lower.ok) {
+      if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: lower.diagnostics }, null, 2) + "\n");
+      else printDiags(lower.diagnostics);
+      return 1;
+    }
+    process.stdout.write(lower.ll);
+    return 0;
+  }
+  if (target === "llvm" && !llvmAvailable) {
+    process.stderr.write(`${CLI_NAME}: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them
+`);
     return 1;
   }
-  if (emitC) {
-    process.stdout.write(cgen.code);
+  if (emit === "c") {
+    const cgen2 = generateC(project.program, sema, { file: project.entry, testMode });
+    const all2 = [...diagnostics, ...cgen2.diagnostics];
+    if (hasErrors2(all2)) {
+      if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all2 }, null, 2) + "\n");
+      else printDiags(all2);
+      return 1;
+    }
+    process.stdout.write(cgen2.code);
     return 0;
   }
   if (!testMode && !lib && !sema.funcs.has("main")) {
@@ -6628,6 +7513,38 @@ ${CLI_NAME}: no \`main\` function found in ${entry}
     dest = basename(entry).replace(/\.noct$/, "") || "a.out";
   }
   if (dest.includes("/") || dest.includes("\\")) mkdirSync(dirname2(dest), { recursive: true });
+  const useLlvm = llvmAvailable && lower.ok && !testMode && !lib;
+  if (useLlvm) {
+    const lb = buildWithLlvm(lower.ll, dest, linkFiles, opt);
+    if (!lb.ok) {
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+      process.stderr.write(`${CLI_NAME}: ${lb.error}
+`);
+      return 1;
+    }
+    if (runAfter) {
+      const r = spawnSync(dest, programArgs, { stdio: "inherit", env: process.env });
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+      return r.status ?? 1;
+    }
+    if (json) process.stdout.write(JSON.stringify({ ok: true, out: dest, backend: "llvm", tool: lb.tool }) + "\n");
+    else process.stdout.write(`built ${dest} (LLVM backend)
+`);
+    return 0;
+  }
+  if (target === "llvm") {
+    if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: lower.diagnostics }, null, 2) + "\n");
+    else printDiags(lower.diagnostics);
+    return 1;
+  }
+  const cgen = generateC(project.program, sema, { file: project.entry, testMode });
+  const all = [...diagnostics, ...cgen.diagnostics];
+  if (hasErrors2(all)) {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+    if (json) process.stdout.write(JSON.stringify({ ok: false, diagnostics: all }, null, 2) + "\n");
+    else printDiags(all);
+    return 1;
+  }
   const built = buildNative(cgen.code, dest, linkFiles, opt);
   if (!built.ok) {
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
@@ -6640,8 +7557,8 @@ ${CLI_NAME}: no \`main\` function found in ${entry}
     if (tempDir) rmSync(tempDir, { recursive: true, force: true });
     return r.status ?? 1;
   }
-  if (json) process.stdout.write(JSON.stringify({ ok: true, out: dest }) + "\n");
-  else process.stdout.write(`built ${dest}
+  if (json) process.stdout.write(JSON.stringify({ ok: true, out: dest, backend: "c" }) + "\n");
+  else process.stdout.write(`built ${dest} (C backend)
 `);
   return 0;
 }
@@ -6978,6 +7895,7 @@ var EXPLAIN = {
   E097: { title: "An operator token is not supported.", body: "Example: `operator << (other: T) -> T`.\nFix: supported operators: + - * / % == != < <= > >=." },
   E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
   E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
+  E160: { title: "The LLVM backend does not support this feature yet.", body: "Fix: build with the C backend (`--target c`) or use `--emit c`." },
   W001: { title: "A local variable is never used.", body: "Reported by `noctis lint`.\nFix: remove the variable, or use it. Names that start with `_` are ignored." }
 };
 function cmdExplain(args) {
@@ -7062,7 +7980,7 @@ usage: ${CLI_NAME} <command> [options]
   new <name> [--template cli|game|web]   create a project
   check [files] [--json] [--lint]        check code; reuses .noctis/cache.json
   test [files] [--json] [--force]        run tests; skips tests that cannot have changed
-  build <file> [-o out] [--emit c] [--target c|wasm] [--opt 0-3] [--lib] [--link file.c]
+  build <file> [-o out] [--emit c|llvm|ir] [--target c|wasm|llvm] [--opt 0-3] [--lib] [--link file.c]
   run <file> [-- args...]                build and run
   fmt [files] [--check]                  trim trailing spaces and extra blank lines
   lint [files] [--json]                  check and report unused variables
