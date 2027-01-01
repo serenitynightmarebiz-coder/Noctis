@@ -436,3 +436,49 @@ There is no manual free, arena, raw pointer or `unchecked` block in 0.1.
 supported subset: numbers, text, functions, loops, lists and printing. The
 website playground runs this backend in the browser. Features outside the
 subset report E090 when you target wasm.
+
+## 17. Editions
+
+Pin an edition at the top of a file. This file uses edition 0.1:
+
+```noctis
+edition 0.1
+
+main {
+    print("hi Night")
+}
+```
+
+Output: `hi Night`. The same pattern is in `compiler/test/stability/hello_01.noct`, and the
+test suite runs it on every change.
+
+Files without the directive use edition 0.2. In 0.2 the string form `fail "boom"` warns W010
+and names the replacement: a named failure with `fails Name` and `fail Name`. A future
+edition gives E170 and names the compiler version that supports it.
+
+## 18. Typed IR and the LLVM path (experimental)
+
+`noctis build FILE --emit ir` prints the typed IR. `--emit llvm` prints LLVM IR text for the
+core scalar subset (whole numbers, decimals, booleans, arithmetic, comparisons, `if`, `while`,
+`for a..b`, direct calls). Strings, lists, structs, classes and built-in calls are not lowered
+yet; they give E160.
+
+Default `noctis build` uses the LLVM path when `clang` or `llc` exists and the program lowers.
+Otherwise it falls back to C. The build line names the backend. Here neither `clang` nor `llc`
+is installed:
+
+```text
+$ noctis build examples/hello.noct -o hello
+built hello (C backend)
+$ noctis build examples/hello.noct --target llvm -o hello
+noctis: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them
+```
+
+`noctis build examples/hello.noct --emit ir` starts with:
+
+```text
+module edition 0.2 memory gc
+fn main() -> void [memory gc] {
+  greet("Night")
+}
+```

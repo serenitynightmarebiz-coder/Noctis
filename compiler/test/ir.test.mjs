@@ -135,7 +135,7 @@ test("build --emit ir and --emit llvm print text", () => {
   writeFileSync(join(dir, "scalar.noct"), SCALAR);
   const ir = cli(["build", "scalar.noct", "--emit", "ir"], { cwd: dir });
   assert.equal(ir.status, 0, ir.stderr);
-  assert.match(ir.stdout, /module edition 2027 memory gc/);
+  assert.match(ir.stdout, /module edition 0.2 memory gc/);
   assert.match(ir.stdout, /fn fib\(n: i64\) -> i64/);
   const ll = cli(["build", "scalar.noct", "--emit", "llvm"], { cwd: dir });
   assert.equal(ll.status, 0, ll.stderr);

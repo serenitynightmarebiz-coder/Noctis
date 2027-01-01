@@ -3,7 +3,6 @@ import {
   tyIsList, tyListElem,
 } from "./types.ts";
 import { Sema } from "./sema.ts";
-import { EDITION } from "./brand.ts";
 
 /** Memory mode carried by the typed IR. One value per module, from `settings gc`. */
 export type MemoryMode = "gc" | "frame" | "pool" | "custom" | "c";
@@ -114,7 +113,7 @@ function tyOf(e: Expr, sema: Sema): Ty {
 export function buildTypedIr(program: Program, sema: Sema): IrModule {
   const memoryMode = memoryModeOf(sema);
   const mod: IrModule = {
-    edition: EDITION,
+    edition: sema.edition,
     memoryMode,
     structs: [],
     classes: [],

@@ -107,7 +107,9 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | Memory | Managed heap with a conservative mark-sweep collector; no manual control yet |
 | Built-ins | `print`/`println`, `len`, `str`, `int`, `float`, `assert`, `input`, `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.random`, `std.math` |
 | C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link`; C only, C++ untested |
-| CLI | `new`, `check`, `test`, `build`, `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (message only) |
+| CLI | `new`, `check`, `test`, `build` (`--emit c\|llvm\|ir`, `--target c\|wasm\|llvm`), `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (message only) |
+| Editions | Works: `edition 0.1` or `edition 0.2` directive; E170 for future editions; W010 deprecation warning; stability programs in `compiler/test/stability/` |
+| Typed IR and LLVM path | Experimental: typed IR and LLVM IR text for core scalars; `--emit ir`, `--emit llvm`, `--target llvm`; falls back to C; native LLVM build untested here (`clang`/`llc` not installed) |
 | Incremental check and selective tests | Works; caches in `.noctis/` |
 | WebAssembly backend and playground | Works for a subset; see the Playground docs page |
 | Benchmarks | Measured against C; Rust is not measured (no rustc) |

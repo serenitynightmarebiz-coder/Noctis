@@ -5733,7 +5733,7 @@ function tyOf(e, sema) {
 function buildTypedIr(program, sema) {
   const memoryMode = memoryModeOf(sema);
   const mod = {
-    edition: EDITION,
+    edition: sema.edition,
     memoryMode,
     structs: [],
     classes: [],
@@ -8073,7 +8073,7 @@ switch (cmd) {
     process.stdout.write(GUIDE);
     break;
   case "migrate":
-    process.stdout.write(`${LANGUAGE} ${VERSION} uses edition ${EDITION}. No earlier edition exists yet, so there is nothing to migrate.
+    process.stdout.write(`${LANGUAGE} ${VERSION} supports editions 0.1 and 0.2. This build has no migrate rewrite rules yet; see docs/limits.md.
 `);
     break;
   case "debug":

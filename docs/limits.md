@@ -83,6 +83,20 @@ paths, game helpers (Vec2/Vec3, input, audio, window, UI).
   WebAssembly size) are not done yet.
 - No three-mode numbers yet, because only the builtin memory mode exists.
 
+## Editions, the LLVM path, and `migrate`
+
+- `edition 0.1` files compile and run, and the suite covers two stability programs.
+  Only one deprecation warning exists today: W010, the string form of `fail`.
+- The typed IR is built for every checked program. The LLVM IR emitter covers core
+  scalars only. Strings, lists, structs, classes and built-in calls give E160 and the
+  build falls back to C.
+- No LLVM native build was verified on the build machine: `clang` and `llc` are not
+  installed. No benchmarks exist for the LLVM path.
+- `noctis migrate` reports the supported editions only. It has no `--to` rewrite rules
+  yet, so bidirectional migration is future work.
+- Interfaces with default methods, error values, generics, maps, JSON, dates, regex and
+  the rest of the 0.2 feature list are not implemented yet.
+
 ## Where this goes next
 
 These are targets, not promises. A feature lands when it works and a real

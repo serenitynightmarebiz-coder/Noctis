@@ -5714,7 +5714,7 @@ function tyOf(e, sema) {
 function buildTypedIr(program, sema) {
   const memoryMode = memoryModeOf(sema);
   const mod = {
-    edition: EDITION,
+    edition: sema.edition,
     memoryMode,
     structs: [],
     classes: [],

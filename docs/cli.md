@@ -116,7 +116,7 @@ Compiles to a native binary, named after the file unless you pass `-o`.
 
 ```text
 $ noctis build main.noct -o out_bin
-built out_bin
+built out_bin (C backend)
 $ ./out_bin
 hello from demo
 ```
@@ -127,6 +127,15 @@ Flags:
 - `--opt 0-3`: gcc optimisation level. Default is 0. Use `--opt 2` for release
   builds and benchmarks.
 - `--emit c`: write the generated C instead of building.
+- `--emit llvm`: write LLVM IR text for the core scalar subset instead of building.
+  Strings, lists, structs, classes and built-in calls give E160.
+- `--emit ir`: write the typed IR as text instead of building.
+- `--target llvm`: force the LLVM path. If `clang` and `llc` are both missing it prints
+  `noctis: LLVM tools (clang or llc) are not installed; the LLVM path needs one of them`
+  and exits 1.
+- Default `build` uses the LLVM path when `clang` or `llc` exists and the program lowers;
+  otherwise it falls back to C. The `built` line names the backend (`C backend` or
+  `LLVM backend`).
 - `--target wasm`: write a WebAssembly module for the supported subset.
 
   ```text
@@ -213,12 +222,12 @@ effects, failures, lists, classes, tests, C interop, and the command list.
 
 ## `migrate`
 
-Reports the edition. In 0.1 there is only edition 2027, so there is nothing to
-migrate yet.
+Reports the supported editions. This build has no rewrite rules yet and no `--to`
+option; see `docs/limits.md`.
 
 ```text
 $ noctis migrate
-Noctis 0.1.0 uses edition 2027. No earlier edition exists yet, so there is nothing to migrate.
+Noctis 0.1.0 supports editions 0.1 and 0.2. This build has no migrate rewrite rules yet; see docs/limits.md.
 ```
 
 ## REPL

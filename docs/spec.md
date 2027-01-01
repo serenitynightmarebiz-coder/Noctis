@@ -83,7 +83,8 @@ unchecked blocks, or per-frame limits in 0.1.
 ## Diagnostics
 
 Syntax and type errors use codes E000 to E003, E010, E020 to E022, E030 to E037, E040, E041,
-E050, E051, E053, E060, E061, E070, E090, E095, E097, E098, E150, and W001. `noctis explain <code>`
+E050, E051, E053, E060, E061, E070, E090, E095, E097, E098, E150, E160, E170, E171, and
+W001, W010. `noctis explain <code>`
 prints the meaning and an example. Errors print with file, line, column, and an optional
 `help:` fix. `--json` gives `{ ok, diagnostics: [{ code, severity, message, line, column, file,
 fix? }] }`.
@@ -100,6 +101,29 @@ fix? }] }`.
   `set` block.
 - A binary operator on struct or class values must match the declared operand type;
   otherwise E150.
+
+## Editions
+
+- A file pins its rules with `edition 0.1` or `edition 0.2` at the top. Files without the
+  directive use edition 0.2.
+- Edition 0.2 adds the W010 warning: the string form `fail "text"` is deprecated; the
+  replacement is a named failure (`fails Name` and `fail Name`). Edition 0.1 files keep the
+  old rules and get no warning.
+- An unknown or future edition gives E170. The message names the edition and the compiler
+  version. A missing version gives E171.
+- `compiler/test/stability/` holds edition 0.1 programs. The test suite compiles and runs them
+  on every change, so a breaking change fails the build.
+
+## Backends
+
+- The C backend through gcc is the fallback and the only complete native backend.
+- A typed IR (`compiler/src/ir.ts`) carries types, effects and the memory mode. The LLVM IR
+  text emitter (`compiler/src/llvm.ts`) covers the core scalar subset: `i64`, `f64`, `bool`,
+  `void`, arithmetic, comparisons, `if`, `while`, `for a..b`, and direct calls. Other features
+  give E160.
+- `noctis build` uses the LLVM path when `clang` or `llc` is installed and the program lowers.
+  Otherwise it falls back to C, and the build line names the backend.
+- The WebAssembly backend is separate and covers the subset described in the tour.
 
 ## Not in 0.1
 
