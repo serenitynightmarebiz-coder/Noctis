@@ -1,13 +1,13 @@
 # Benchmark results
 
-Measured on 2027-01-01T11:22:35.994Z with Node v24.22.1, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, rustc not found.
+Measured on 2027-01-01T16:20:27.412Z with Node v24.22.1, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, rustc not found.
 
 | Benchmark | Noctis external (min / median ms) | C external (min / median ms) | Rust external (min / median ms) | Noctis / C | Noctis in-process (min / median ms) | C in-process (min / median ms) | Output |
 |---|---|---|---|---|---|---|---|
-| fib | 10.49 / 13.76 | 11 / 13.65 | not run | 0.95x | 2.29 / 2.97 | 2.28 / 2.83 | `832040` |
-| sum | 72.89 / 84.46 | 70.37 / 76.42 | not run | 1.04x | 60.91 / 66.36 | 61.08 / 62.83 | `3749999775000003` |
-| sieve | 15.41 / 17.48 | 11.65 / 12.9 | not run | 1.32x | 7.08 / 7.53 | 2.83 / 2.98 | `78498` |
-| sieve_prealloc | 41.75 / 45.15 | 23.34 / 25.73 | not run | 1.79x | 32.42 / 37.09 | 15.54 / 16.64 | `78498` |
+| fib | 11.09 / 13.66 | 10.9 / 14.47 | not run | 1.02x | 2.2 / 3.07 | 2.18 / 3.37 | `832040` |
+| sum | 69.74 / 82.58 | 68.85 / 76.17 | not run | 1.01x | 61.21 / 67.09 | 61.71 / 68.99 | `3749999775000003` |
+| sieve | 14.14 / 16.42 | 11.05 / 12.23 | not run | 1.28x | 7.06 / 8.06 | 3.01 / 3.49 | `78498` |
+| sieve_prealloc | 42.12 / 44.17 | 23.28 / 25.57 | not run | 1.81x | 30.33 / 39.17 | 15.61 / 22.21 | `78498` |
 
 Method:
 

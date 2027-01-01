@@ -9,7 +9,7 @@ test helpers.
 |---|---|---|
 | 1 | `fmt` re-indents blocks | `compiler/src/cli.ts` |
 | 2 | REPL keeps variables between lines | `compiler/src/cli.ts` |
-| 3 | Operator overloading for structs | `parser.ts`, `sema.ts`, `codegen_c.ts` |
+| 3 | Operator overloading and properties for structs and classes | `parser.ts`, `sema.ts`, `codegen_c.ts` |
 | 4 | Generic functions and classes | `parser.ts`, `types.ts`, `sema.ts`, `codegen_c.ts` |
 | 5 | Interfaces with default methods | `parser.ts`, `types.ts`, `sema.ts`, `codegen_c.ts` |
 | 6 | Map type | `runtime_c.ts`, `sema.ts`, `codegen_c.ts` |
@@ -45,25 +45,29 @@ Start in `compiler/src/cli.ts` (the REPL loop). Test by piping lines to
 `noctis` and asserting the output. Done when a two-line program with a variable
 works and an expression line prints its value.
 
-## 3. Operator overloading for structs
+## 3. Operator overloading and properties for structs and classes (done in 0.1)
 
-Let a struct define operators like `Vec2 + Vec2`:
+Structs and classes support binary operators with one operand:
 
 ```noctis
 struct Vec2 {
     x: f64
     y: f64
-    fn add(self, other: Vec2) -> Vec2 { return Vec2 { x: self.x + other.x, y: self.y + other.y } }
+    operator + (other: Vec2) -> Vec2 { return other }
 }
 ```
 
-Use one clear syntax for the declaration and say why in the issue. Check both
-sides' types, report a normal diagnostic when no operator matches, and add a
-test that uses `+`, `-`, and `==` on a struct.
+Properties declare a name, a type, and get and/or set blocks:
 
-Start in `compiler/src/parser.ts`, `types.ts`, `sema.ts`, `codegen_c.ts`. Add
-`examples/operators.noct` once it works, and update `docs/roadmap.md`, the
-README table, and the site Roadmap page.
+```noctis
+struct Counter {
+    n: i64
+    property value: i64 { get { return self.n } set(v) { self.n = v } }
+}
+```
+
+Done when `Vec2 + Vec2` and `c.value = 5` run on structs and classes, signature errors
+(E150) are reported, and `examples/operators.noct` and `examples/properties.noct` exist.
 
 ## 4. Generic functions and classes
 

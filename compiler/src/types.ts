@@ -256,6 +256,15 @@ export interface Block {
   loc: Loc;
 }
 
+export interface PropInfo {
+  name: string;
+  ty: Ty;
+  hasGet: boolean;
+  hasSet: boolean;
+  getMethod: string | null;
+  setMethod: string | null;
+}
+
 export function tyIsList(t: Ty): boolean {
   return t.startsWith("[") && t.endsWith("]");
 }

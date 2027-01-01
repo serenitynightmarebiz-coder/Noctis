@@ -18,6 +18,11 @@ export interface CGenResult {
 
 const C_ABI_TYPES = new Set(["i64", "f64", "bool", "cstr", "void"]);
 
+function cIdent(name: string): string {
+  return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+const BINARY_OPS = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
+
 function cStr(s: string): string {
   let out = '"';
   for (const ch of s) {
@@ -355,7 +360,7 @@ class CGen {
   }
 
   private methodCName(m: MethodInfo): string {
-    return `nm_${m.implOwner}_${m.name}`;
+    return `nm_${m.implOwner}_${cIdent(m.name)}`;
   }
 
   private methodParamsC(kind: "class" | "struct", owner: string, m: MethodInfo): string[] {
@@ -401,7 +406,7 @@ class CGen {
       if (c.vtableOrder.length === 0) {
         this.emit(`typedef struct { int _unused; } NV_${name};`);
       } else {
-        const slots = c.vtableOrder.map((m) => `void (*m_${m})(void);`);
+        const slots = c.vtableOrder.map((m) => `void (*m_${cIdent(m)})(void);`);
         this.emit(`typedef struct { ${slots.join(" ")} } NV_${name};`);
       }
     }
@@ -892,6 +897,19 @@ class CGen {
         return;
       }
       case "assign": {
+        if (s.op === "=" && s.target.kind === "member") {
+          const res = this.sema.memberRes.get(s.target);
+          if (res?.kind === "prop") {
+            const ownerInfo = res.ownerKind === "class" ? this.sema.classes.get(res.owner)! : this.sema.structs.get(res.owner)!;
+            const info = ownerInfo?.props.get(res.prop);
+            const key = info?.setMethod ?? null;
+            if (key) {
+              const code = this.genMethodCallCode(s.target.object, res.ownerKind, res.owner, key, [s.value]);
+              this.emit(`${code};`);
+              return;
+            }
+          }
+        }
         const tt = this.exprTy(s.target);
         if (s.target.kind === "index") {
           const listTy = this.exprTy(s.target.object);
@@ -1255,6 +1273,14 @@ class CGen {
         if (res.kind === "enumVariant") return `((int64_t)${res.index})`;
         if (res.kind === "lenProp") return `((int64_t)(${this.genExpr(e.object)})->len)`;
         if (res.kind === "ns") return "0";
+        if (res.kind === "prop") {
+          const ownerInfo = res.ownerKind === "class" ? this.sema.classes.get(res.owner)! : this.sema.structs.get(res.owner)!;
+          const info = ownerInfo?.props.get(res.prop);
+          const key = info?.getMethod ?? null;
+          if (!key) return "0";
+          const m = ownerInfo!.methods.get(key)!;
+          return this.genMethodCallCode(e.object, res.ownerKind, res.owner, key, []);
+        }
         const obj = this.genExpr(e.object);
         if (this.fieldIsPointer(e.object)) return `((${obj})->${e.name})`;
         return `((${obj}).${e.name})`;
@@ -1303,6 +1329,15 @@ class CGen {
 
   private genBinary(e: Extract<Expr, { kind: "binary" }>): string {
     const op = e.op;
+    if (BINARY_OPS.includes(op)) {
+      const lt = this.exprTy(e.left);
+      const rt = this.exprTy(e.right);
+      const m = this.sema.findOperator(op, lt, rt, e.loc);
+      if (m) {
+        const ownerKind = this.sema.classes.has(m.implOwner) ? "class" : "struct";
+        return this.genMethodCallCode(e.left, ownerKind, m.implOwner, m.name, [e.right]);
+      }
+    }
     let l = this.genExpr(e.left);
     let r = this.genExpr(e.right);
     const lt = this.exprTy(e.left);
@@ -1329,6 +1364,26 @@ class CGen {
     return `((${l}) ${op} (${r}))`;
   }
 
+  private genMethodCallCode(objExpr: Expr, ownerKind: "class" | "struct", owner: string, method: string, args: Expr[]): string {
+    if (ownerKind === "class") {
+      const cls = this.sema.classes.get(owner)!;
+      const m = cls.methods.get(method)!;
+      const recv = this.genExpr(objExpr);
+      const argVals = args.map((a, i) => (i < m.params.length ? this.coerce(a, m.params[i]!) : this.genExpr(a)));
+      const r = this.fresh("r");
+      const ret = this.ownType(m.returnType);
+      const argTypes = [`${this.className(owner)}*`, ...m.params.map((p) => this.ownType(p))].join(", ");
+      return `({ ${this.className(owner)}* ${r} = (${this.className(owner)}*)(${recv}); ((${ret} (*)(${argTypes}))((NV_${owner}*)${r}->vt)->m_${cIdent(method)})(${[r, ...argVals].join(", ")}); })`;
+    }
+    const si = this.sema.structs.get(owner)!;
+    const m = si.methods.get(method)!;
+    const argVals = args.map((a, i) => (i < m.params.length ? this.coerce(a, m.params[i]!) : this.genExpr(a)));
+    const lv = this.genLValue(objExpr);
+    if (lv !== null) return `${this.methodCName(m)}(&${lv}${argVals.length ? ", " + argVals.join(", ") : ""})`;
+    const t = this.fresh("s");
+    return `({ ${this.structName(owner)} ${t} = ${this.genExpr(objExpr)}; ${this.methodCName(m)}(&${t}${argVals.length ? ", " + argVals.join(", ") : ""}); })`;
+  }
+
   private genCall(e: Extract<Expr, { kind: "call" }>): string {
     const res = this.sema.callRes.get(e);
     if (!res) return "0";
@@ -1348,22 +1403,7 @@ class CGen {
       case "builtin": return this.genBuiltin(res.name, e);
       case "method": {
         if (callee.kind !== "member") return "0";
-        if (res.ownerKind === "class") {
-          const cls = this.sema.classes.get(res.owner)!;
-          const m = cls.methods.get(res.method)!;
-          const recv = this.genExpr(callee.object);
-          const args = this.genArgs(e.args, m.params);
-          const r = this.fresh("r");
-          const ret = this.ownType(m.returnType);
-          const argTypes = [`${this.className(res.owner)}*`, ...m.params.map((p) => this.ownType(p))].join(", ");
-          return `({ ${this.className(res.owner)}* ${r} = (${this.className(res.owner)}*)(${recv}); ((${ret} (*)(${argTypes}))((NV_${res.owner}*)${r}->vt)->m_${res.method})(${[r, ...args].join(", ")}); })`;
-        }
-        const m = this.sema.structs.get(res.owner)!.methods.get(res.method)!;
-        const args = this.genArgs(e.args, m.params);
-        const lv = this.genLValue(callee.object);
-        if (lv !== null) return `${this.methodCName(m)}(&${lv}${args.length ? ", " + args.join(", ") : ""})`;
-        const t = this.fresh("s");
-        return `({ ${this.structName(res.owner)} ${t} = ${this.genExpr(callee.object)}; ${this.methodCName(m)}(&${t}${args.length ? ", " + args.join(", ") : ""}); })`;
+        return this.genMethodCallCode(callee.object, res.ownerKind, res.owner, res.method, e.args);
       }
       case "strMethod": {
         if (callee.kind !== "member") return "0";

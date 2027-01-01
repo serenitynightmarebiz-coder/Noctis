@@ -97,6 +97,8 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | Plain and typed styles in one file | Works; `examples/greet.noct` |
 | Types `i64`, `f64`, `bool`, `str`, `cstr`, `void`, `[T]`, structs, classes, enums | Works |
 | Classes: single inheritance, virtual methods, constructors | Works; `examples/classes.noct` |
+| Operators on structs and classes: binary operators with one operand, e.g. `Vec2 + Vec2` | Works; `examples/operators.noct` |
+| Properties: `property name: T { get { ... } set(v) { ... } }`, read and assign | Works; `examples/properties.noct` |
 | Lists and text: `len`, `push`, `pop`, index, `+` | Works; `examples/lists.noct` |
 | Control flow: `if`, `while`, `for a..b`, `break`, `continue`, `return`, `fail` | Works |
 | Effects: `Console`, `FileSystem`, `Env`, `Clock`, `Random` | Checked on `fn`; `needs` added by `noctis fix` |
@@ -109,7 +111,7 @@ It was tested from a fresh home folder in `/tmp` on this machine. See
 | WebAssembly backend and playground | Works for a subset; see the Playground docs page |
 | Benchmarks | Measured against C; Rust is not measured (no rustc) |
 | Website | Astryx + Vite; home, docs with URLs, playground, install, benchmarks, roadmap |
-| Not in 0.1 | Interfaces with default methods, operator overloading, generics, properties, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
+| Not in 0.1 | Interfaces with default methods, generics, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
 
 `docs/roadmap.md` and the site Roadmap page list the full working, partial, and planned sets.
 `docs/spec.md` holds the language rules; `docs/architecture.md` explains the compiler and caches.
@@ -213,9 +215,8 @@ scripts/            Compiler build, WASM smoke test, install.sh
 
 ## Limits and rough edges
 
-- 0.1 checks many things but lacks the larger design: no interfaces, generics, operator
-  overloading, properties, error values, manual memory control, contracts, or standard library
-  batteries beyond the list above.
+- 0.1 checks many things but lacks the larger design: no interfaces, generics, error values,
+  manual memory control, contracts, or standard library batteries beyond the list above.
 - The collector is conservative over the C stack and runs at `-O0` by default. `--opt 2` is
   exercised only by the sieve benchmark.
 - The WebAssembly backend is a separate code path and supports a subset (`print`, numbers, bools,
