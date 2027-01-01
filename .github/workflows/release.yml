@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to release, for example v0.1.0"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npm run build:compiler
+      - name: Run the test suite
+        run: node --test compiler/test/*.test.mjs
+      - name: Package the compiler
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="noctis-$VERSION"
+          rm -rf "$NAME" dist-release
+          mkdir -p "$NAME/compiler" "$NAME/scripts" dist-release
+          cp -r compiler/dist "$NAME/compiler/dist"
+          cp package.json README.md LICENSE "$NAME/"
+          cp scripts/install.sh "$NAME/scripts/"
+          cp -r examples docs "$NAME/"
+          tar -czf "dist-release/$NAME.tar.gz" "$NAME"
+          if command -v zip >/dev/null 2>&1; then
+            zip -qr "dist-release/$NAME.zip" "$NAME"
+          else
+            (cd "$NAME/.." && python3 -c "import shutil; shutil.make_archive('dist-release/$NAME', 'zip', '.', '$NAME')")
+          fi
+          ls -l dist-release
+      - name: Smoke-test the packaged compiler
+        run: |
+          TEMP=$(mktemp -d)
+          tar -xzf dist-release/*.tar.gz -C "$TEMP"
+          NV=$(ls "$TEMP")
+          cd "$TEMP/$NV"
+          node compiler/dist/noctis.mjs --version
+          node compiler/dist/noctis.mjs run examples/hello.noct
+          mkdir -p proj && cd proj
+          printf 'fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n' > math.noct
+          printf 'import "math.noct"\nmain {\n    print(add(2, 3))\n}\n' > main.noct
+          node "$TEMP/$NV/compiler/dist/noctis.mjs" run main.noct
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Noctis ${TAG#v}" --generate-notes
+          gh release upload "$TAG" dist-release/* --clobber
+          gh release view "$TAG" --json url,assets
