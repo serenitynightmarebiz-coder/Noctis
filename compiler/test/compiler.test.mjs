@@ -339,6 +339,45 @@ test("imports: missing file, cycle, and duplicate names are reported", () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("imports across files: shapes, util, and app share one program", () => {
+  const dir = tmp();
+  write(dir, "shapes.noct", `class Point {
+    x: i64
+    y: i64
+    fn new(x: i64, y: i64) {
+        self.x = x
+        self.y = y
+    }
+    fn sum(self) -> i64 {
+        return self.x + self.y
+    }
+}
+
+fn make_point(x: i64, y: i64) -> Point {
+    return Point(x, y)
+}
+`);
+  write(dir, "util.noct", `import "shapes.noct"
+
+fn label(p: Point) -> str {
+    return "pt"
+}
+`);
+  write(dir, "app.noct", `import "shapes.noct"
+import "util.noct"
+
+main {
+    let p = make_point(3, 4)
+    print(p.sum())
+    print(label(p))
+}
+`);
+  const r = cli(["run", join(dir, "app.noct")], { cwd: dir });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "7\npt\n");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("WebAssembly backend runs fib, loops, functions and strings", async () => {
   const src = `fn fib(n: i64) -> i64 {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nfn add(a: f64, b: f64) -> f64 { return a + b }\nmain {\n    print("hello from wasm")\n    let total = 0\n    for i in 0..6 { total += i }\n    while total > 10 { total -= 5 }\n    print(add(1.5, 2.0), total, fib(10), 9 % 4, 7 / 2, 2.0 / 4.0)\n    let x = 3\n    x = x * 2 + 1\n    print(x, !(x == 7), x >= 7 && x != 0, "a" == "b")\n}\n`;
   // "a" == "b" is not in the playlist subset; use a supported program instead.
