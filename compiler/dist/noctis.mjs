@@ -2637,7 +2637,9 @@ static void n_list_free(NList *l) {
   n_gc_free(l);
 }
 static void n_list_cleanup(NList **p) { if (*p) n_list_free(*p); }
-#define N_OWNED(name, lvalue) NList *name __attribute__((cleanup(n_list_cleanup))) = (lvalue);
+typedef struct NOwned { NRoot root; NList *list; } NOwned;
+static void n_owned_cleanup(NOwned *o) { n_root_pop(&o->root); if (o->list) n_list_free(o->list); }
+#define N_OWNED(name, lvalue) NList *name##_held = (lvalue); NOwned name __attribute__((cleanup(n_owned_cleanup))) = { { n_roots, (void **)&name##_held }, name##_held }; n_roots = &name.root;
 static void n_push_bits(NList *l, int64_t bits) {
   n_list_grow(l, l->len + 1);
   ((int64_t *)l->data)[l->len++] = bits;
