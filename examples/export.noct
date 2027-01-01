@@ -1,0 +1,12 @@
+// Export functions to C. Build with examples/export_main.c linked in.
+export fn triple(x: i64) -> i64 {
+    return x * 3
+}
+
+fn helper(x: i64) -> i64 {
+    return x + 1
+}
+
+export fn forty_two() -> i64 {
+    return helper(41)
+}

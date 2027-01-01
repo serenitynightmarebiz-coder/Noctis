@@ -1,0 +1,971 @@
+import {
+  Diagnostic, diag, Program, Expr, Stmt, Ty, FuncDecl, Block, TestDecl, tyIsList, tyListElem,
+} from "./types.ts";
+import {
+  Sema, FuncInfo, MethodInfo, UNKNOWN,
+} from "./sema.ts";
+import { RUNTIME_C } from "./runtime_c.ts";
+
+export interface CGenOptions {
+  file?: string;
+  testMode?: boolean;
+}
+
+export interface CGenResult {
+  code: string;
+  diagnostics: Diagnostic[];
+}
+
+const C_ABI_TYPES = new Set(["i64", "f64", "bool", "cstr", "void"]);
+
+function cStr(s: string): string {
+  let out = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (ch === "\\") out += "\\\\";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\t") out += "\\t";
+    else if (ch === "\r") out += "\\r";
+    else if (c < 32 || c === 127) out += "\\" + c.toString(8).padStart(3, "0");
+    else out += ch;
+  }
+  return out + '"';
+}
+
+export function cTy(t: Ty): string {
+  switch (t) {
+    case "i64": return "int64_t";
+    case "f64": return "double";
+    case "bool": return "bool";
+    case "str": return "NStr*";
+    case "cstr": return "const char*";
+    case "void": return "void";
+    case UNKNOWN: return "int64_t";
+  }
+  if (tyIsList(t)) return "NList*";
+  if (t.startsWith("NC_") || t.startsWith("NS_")) return t;
+  return t;
+}
+
+function listKind(elem: Ty, sema: Sema): number {
+  if (elem === "i64" || sema.enums.has(elem)) return 0;
+  if (elem === "f64") return 1;
+  if (elem === "bool") return 2;
+  if (elem === "str") return 3;
+  return 4;
+}
+
+class CGen {
+  private lines: string[] = [];
+  private ind = 0;
+  private tmp = 0;
+  private diags: Diagnostic[] = [];
+  private scopes: Map<string, { c: string; ty: Ty }>[] = [];
+  private used = new Set<string>();
+  private cur: { retTy: Ty; selfOwner: string | null; selfKind: "class" | "struct" | null; name: string; file: string; isTest: boolean } | null = null;
+
+  constructor(private program: Program, private sema: Sema, private opts: CGenOptions = {}) {}
+
+  private emit(s: string): void {
+    this.lines.push("  ".repeat(this.ind) + s);
+  }
+
+  private fresh(prefix: string): string {
+    return "_" + prefix + (++this.tmp);
+  }
+
+  private unique(base: string): string {
+    let n = base;
+    let k = 1;
+    while (this.used.has(n)) n = `${base}_${++k}`;
+    this.used.add(n);
+    return n;
+  }
+
+  private exprTy(e: Expr): Ty {
+    return this.sema.exprTy.get(e) ?? UNKNOWN;
+  }
+
+  private structName(name: string): string { return `NS_${name}`; }
+  private className(name: string): string { return `NC_${name}`; }
+
+  private ownType(t: Ty): string {
+    if (t === UNKNOWN) return "int64_t";
+    if (tyIsList(t)) return "NList*";
+    if (this.sema.structs.has(t)) return this.structName(t);
+    if (this.sema.classes.has(t)) return this.className(t) + "*";
+    if (this.sema.enums.has(t)) return "int64_t";
+    return cTy(t);
+  }
+
+  private classOrder(): string[] {
+    const order: string[] = [];
+    const seen = new Set<string>();
+    const visit = (name: string): void => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      const c = this.sema.classes.get(name);
+      if (c?.parent) visit(c.parent);
+      order.push(name);
+    };
+    for (const name of this.sema.classes.keys()) visit(name);
+    return order;
+  }
+
+  private structOrder(): string[] {
+    const order: string[] = [];
+    const state = new Map<string, number>();
+    const visit = (name: string): void => {
+      const st = state.get(name) ?? 0;
+      if (st === 2) return;
+      if (st === 1) {
+        const info = this.sema.structs.get(name)!;
+        this.diags.push(diag("E031", `The struct \`${name}\` contains itself by value.`, info.decl.loc, "Use a class, or store the value in a list.", "type"));
+        return;
+      }
+      state.set(name, 1);
+      const info = this.sema.structs.get(name)!;
+      for (const f of info.fields) if (this.sema.structs.has(f.ty)) visit(f.ty);
+      state.set(name, 2);
+      order.push(name);
+    };
+    for (const name of this.sema.structs.keys()) visit(name);
+    return order;
+  }
+
+  private ownMethods(): { kind: "class" | "struct"; owner: string; m: MethodInfo }[] {
+    const out: { kind: "class" | "struct"; owner: string; m: MethodInfo }[] = [];
+    const seen = new Set<MethodInfo>();
+    for (const [name, s] of this.sema.structs) {
+      for (const m of s.methods.values()) {
+        if (m.implOwner === name && !seen.has(m)) { seen.add(m); out.push({ kind: "struct", owner: name, m }); }
+      }
+    }
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name)!;
+      for (const m of c.methods.values()) {
+        if (m.implOwner === name && !seen.has(m)) { seen.add(m); out.push({ kind: "class", owner: name, m }); }
+      }
+      if (c.ctorOwn && !seen.has(c.ctorOwn)) {
+        seen.add(c.ctorOwn);
+        out.push({ kind: "class", owner: name, m: c.ctorOwn });
+      }
+    }
+    return out;
+  }
+
+  private methodCName(m: MethodInfo): string {
+    return `nm_${m.implOwner}_${m.name}`;
+  }
+
+  private methodParamsC(kind: "class" | "struct", owner: string, m: MethodInfo): string[] {
+    const selfC = kind === "class" ? `${this.className(owner)}*` : `${this.structName(owner)}*`;
+    const out = [`${selfC} self`];
+    const hasSelf = m.decl.params.length > 0 && m.decl.params[0]!.name === "self";
+    const declParams = hasSelf ? m.decl.params.slice(1) : m.decl.params;
+    declParams.forEach((p, i) => {
+      out.push(`${this.ownType(m.params[i] ?? "i64")} p_${p.name}`);
+    });
+    return out;
+  }
+
+  run(): CGenResult {
+    this.lines.push(RUNTIME_C);
+    this.emitTypedefs();
+    this.emitVtableTypes();
+    this.emitStructDefs();
+    this.emitClassDefs();
+    this.emitPrototypes();
+    this.emitVtables();
+    this.emitFunctions();
+    this.emitMakes();
+    if (this.opts.testMode) this.emitTestRunner();
+    else this.emitMainWrapper();
+    return { code: this.lines.join("\n") + "\n", diagnostics: this.diags };
+  }
+
+  private emitTypedefs(): void {
+    for (const name of this.structOrder()) this.emit(`typedef struct ${this.structName(name)} ${this.structName(name)};`);
+    for (const name of this.classOrder()) this.emit(`typedef struct ${this.className(name)} ${this.className(name)};`);
+    this.emit("");
+  }
+
+  private emitVtableTypes(): void {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name)!;
+      if (c.vtableOrder.length === 0) {
+        this.emit(`typedef struct { int _unused; } NV_${name};`);
+      } else {
+        const slots = c.vtableOrder.map((m) => `void (*m_${m})(void);`);
+        this.emit(`typedef struct { ${slots.join(" ")} } NV_${name};`);
+      }
+    }
+    this.emit("");
+  }
+
+  private emitStructDefs(): void {
+    for (const name of this.structOrder()) {
+      const info = this.sema.structs.get(name)!;
+      if (info.fields.length === 0) { this.emit(`struct ${this.structName(name)} { int _empty; };`); continue; }
+      this.emit(`struct ${this.structName(name)} {`);
+      this.ind++;
+      for (const f of info.fields) this.emit(`${this.ownType(f.ty)} ${f.name};`);
+      this.ind--;
+      this.emit("};");
+    }
+    this.emit("");
+  }
+
+  private emitClassDefs(): void {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name)!;
+      this.emit(`struct ${this.className(name)} {`);
+      this.ind++;
+      this.emit("void *vt;");
+      for (const f of c.fields) this.emit(`${this.ownType(f.ty)} ${f.name};`);
+      this.ind--;
+      this.emit("};");
+    }
+    this.emit("");
+  }
+
+  private fnCName(d: FuncDecl): string {
+    if (d.isExport || d.isExtern) return d.name;
+    return `nf_${d.name}`;
+  }
+
+  private emitPrototypes(): void {
+    for (const fn of this.sema.funcs.values()) {
+      const d = fn.decl;
+      const ret = this.ownType(fn.returnType);
+      const params = d.params.map((p, i) => `${this.ownType(fn.params[i] ?? "i64")} p_${p.name}`);
+      const sig = `(${params.length ? params.join(", ") : "void"})`;
+      if (d.isExtern) this.emit(`extern ${ret} ${this.fnCName(d)}${sig};`);
+      else if (d.isExport) this.emit(`${ret} ${this.fnCName(d)}${sig};`);
+      else this.emit(`static ${ret} ${this.fnCName(d)}${sig};`);
+    }
+    for (const w of this.ownMethods()) {
+      const ret = w.m.name === "new" ? "void" : this.ownType(w.m.returnType);
+      this.emit(`static ${ret} ${this.methodCName(w.m)}(${this.methodParamsC(w.kind, w.owner, w.m).join(", ")});`);
+    }
+    for (const name of this.classOrder()) {
+      const ctor = this.sema.effectiveCtor(name);
+      const params = (ctor?.params ?? []).map((t, i) => `${this.ownType(t)} a${i}`);
+      this.emit(`static ${this.className(name)}* nm_${name}_make(${params.length ? params.join(", ") : "void"});`);
+    }
+    const tests = this.program.decls.filter((d): d is TestDecl => d.kind === "test");
+    if (this.opts.testMode) {
+      tests.forEach((_t, i) => this.emit(`static void nt_${i}(void);`));
+    }
+    this.emit("");
+  }
+
+  private emitVtables(): void {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name)!;
+      if (c.vtableOrder.length === 0) {
+        this.emit(`static const NV_${name} nvt_${name} = { 0 };`);
+        continue;
+      }
+      const slots = c.vtableOrder.map((m) => {
+        const mi = c.methods.get(m)!;
+        return `(void (*)(void))${this.methodCName(mi)}`;
+      });
+      this.emit(`static const NV_${name} nvt_${name} = { ${slots.join(", ")} };`);
+    }
+    this.emit("");
+  }
+
+  private emitFunctions(): void {
+    for (const fn of this.sema.funcs.values()) {
+      const d = fn.decl;
+      if (d.isExtern) continue;
+      const isStatic = !d.isExport;
+      this.scopes = [new Map()];
+      this.used = new Set();
+      const params: string[] = [];
+      d.params.forEach((p, i) => {
+        const ty = fn.params[i] ?? "i64";
+        const c = this.unique("p_" + p.name);
+        this.scopes[0]!.set(p.name, { c, ty });
+        params.push(`${this.ownType(ty)} ${c}`);
+      });
+      this.cur = { retTy: fn.returnType, selfOwner: null, selfKind: null, name: d.name, file: this.opts.file ?? "<input>", isTest: false };
+      this.emit(`${isStatic ? "static " : ""}${this.ownType(fn.returnType)} ${this.fnCName(d)}(${params.length ? params.join(", ") : "void"}) {`);
+      this.ind++;
+      this.genStmts(d.body.stmts);
+      this.ind--;
+      this.emit("}");
+      this.emit("");
+    }
+    for (const w of this.ownMethods()) {
+      this.genMethod(w.kind, w.owner, w.m);
+    }
+    if (this.opts.testMode) {
+      const tests = this.program.decls.filter((d): d is TestDecl => d.kind === "test");
+      tests.forEach((t, i) => {
+        this.scopes = [new Map()];
+        this.used = new Set();
+        this.cur = { retTy: "void", selfOwner: null, selfKind: null, name: t.name, file: this.opts.file ?? "<input>", isTest: true };
+        this.emit(`static void nt_${i}(void) {`);
+        this.ind++;
+        this.genStmts(t.body.stmts);
+        this.ind--;
+        this.emit("}");
+        this.emit("");
+      });
+    }
+  }
+
+  private genMethod(kind: "class" | "struct", owner: string, m: MethodInfo): void {
+    this.scopes = [new Map()];
+    this.used = new Set();
+    const hasSelf = m.decl.params.length > 0 && m.decl.params[0]!.name === "self";
+    const declParams = hasSelf ? m.decl.params.slice(1) : m.decl.params;
+    const params = ['self'];
+    const sig = this.methodParamsC(kind, owner, m);
+    declParams.forEach((p, i) => {
+      const ty = m.params[i] ?? "i64";
+      const c = this.unique("p_" + p.name);
+      this.scopes[0]!.set(p.name, { c, ty });
+      params.push(c);
+    });
+    const retTy = m.name === "new" ? "void" : m.returnType;
+    this.cur = { retTy, selfOwner: owner, selfKind: kind, name: m.name, file: this.opts.file ?? "<input>", isTest: false };
+    this.emit(`static ${this.ownType(retTy)} ${this.methodCName(m)}(${sig.join(", ")}) {`);
+    this.ind++;
+    this.genStmts(m.decl.body.stmts);
+    this.ind--;
+    this.emit("}");
+    this.emit("");
+    void params;
+  }
+
+  private emitMakes(): void {
+    for (const name of this.classOrder()) {
+      const c = this.sema.classes.get(name)!;
+      const ctor = this.sema.effectiveCtor(name);
+      const params = (ctor?.params ?? []).map((t, i) => `${this.ownType(t)} a${i}`);
+      this.emit(`static ${this.className(name)}* nm_${name}_make(${params.length ? params.join(", ") : "void"}) {`);
+      this.ind++;
+      const self = this.fresh("self");
+      this.emit(`${this.className(name)}* ${self} = (${this.className(name)}*)n_gc_alloc(sizeof(${this.className(name)}));`);
+      this.emit(`${self}->vt = (void *)&nvt_${name};`);
+      // Run a zero-argument base constructor automatically so base fields are set up.
+      if (c.parent) {
+        const baseCtor = this.sema.effectiveCtor(c.parent);
+        if (c.ctorOwn && baseCtor && baseCtor.params.length === 0) {
+          this.emit(`${this.methodCName(baseCtor)}((${this.className(baseCtor.implOwner)}*)${self});`);
+        }
+      }
+      if (c.ctorOwn) {
+        const args = c.ctorOwn.params.map((_t, i) => `a${i}`);
+        this.emit(`${this.methodCName(c.ctorOwn)}(${[self, ...args].join(", ")});`);
+      } else if (ctor) {
+        const args = ctor.params.map((_t, i) => `a${i}`);
+        this.emit(`${this.methodCName(ctor)}((${this.className(ctor.implOwner)}*)${self}${args.length ? ", " + args.join(", ") : ""});`);
+      }
+      this.emit(`return ${self};`);
+      this.ind--;
+      this.emit("}");
+      this.emit("");
+    }
+  }
+
+  private emitMainWrapper(): void {
+    const main = this.sema.funcs.get("main");
+    if (!main || main.decl.isExtern) return;
+    if (main.decl.params.length > 0) return;
+    const ret = main.returnType;
+    this.emit("int main(int argc, char **argv) {");
+    this.ind++;
+    this.emit("n_init(argc, argv);");
+    if (ret === "void") {
+      this.emit(`${this.fnCName(main.decl)}();`);
+      this.emit("n_shutdown();");
+      this.emit("return 0;");
+    } else {
+      this.emit(`${this.ownType(ret)} _rc = ${this.fnCName(main.decl)}();`);
+      this.emit("n_shutdown();");
+      this.emit("return (int)_rc;");
+    }
+    this.ind--;
+    this.emit("}");
+  }
+
+  private emitTestRunner(): void {
+    const tests = this.program.decls.filter((d): d is TestDecl => d.kind === "test");
+    if (tests.length === 0) {
+      this.emit("static const char *nt_names[] = { 0 };");
+      this.emit("static void (*nt_fns[])(void) = { 0 };");
+    } else {
+      this.emit(`static const char *nt_names[] = { ${tests.map((t) => cStr(t.name)).join(", ")} };`);
+      this.emit(`static void (*nt_fns[])(void) = { ${tests.map((_t, i) => `nt_${i}`).join(", ")} };`);
+    }
+    this.emit(`static const int nt_count = ${tests.length};`);
+    this.emit("int main(int argc, char **argv) {");
+    this.ind++;
+    this.emit("n_init(argc, argv);");
+    this.emit('if (argc > 1 && strcmp(argv[1], "--list") == 0) {');
+    this.ind++;
+    this.emit('for (int i = 0; i < nt_count; i++) printf("%s\\n", nt_names[i]);');
+    this.emit("n_shutdown();");
+    this.emit("return 0;");
+    this.ind--;
+    this.emit("}");
+    this.emit("if (argc > 1) {");
+    this.ind++;
+    this.emit("for (int i = 0; i < nt_count; i++) {");
+    this.ind++;
+    this.emit('if (strcmp(argv[1], nt_names[i]) == 0) { nt_fns[i](); n_shutdown(); return 0; }');
+    this.ind--;
+    this.emit("}");
+    this.emit('fprintf(stderr, "noctis: no test named %s\\n", argv[1]);');
+    this.emit("return 2;");
+    this.ind--;
+    this.emit("}");
+    this.emit("for (int i = 0; i < nt_count; i++) {");
+    this.ind++;
+    this.emit("nt_fns[i]();");
+    this.ind--;
+    this.emit("}");
+    this.emit("n_shutdown();");
+    this.emit("return 0;");
+    this.ind--;
+    this.emit("}");
+  }
+
+  // ---------- statements ----------
+
+  private genStmts(stmts: Stmt[]): void {
+    for (const s of stmts) this.genStmt(s);
+  }
+
+  private genStmt(s: Stmt): void {
+    switch (s.kind) {
+      case "let": {
+        let ty = s.ty ?? (s.value ? this.exprTy(s.value) : "i64");
+        if (ty === "void") return;
+        if (ty === UNKNOWN) ty = "i64";
+        const c = this.unique("v_" + s.name);
+        const voidValue = s.value ? this.exprTy(s.value) === "void" : false;
+        const code = s.value && !voidValue ? this.coerce(s.value, ty) : this.zero(ty);
+        this.emit(`${this.ownType(ty)} ${c} = ${code};`);
+        this.scopes[this.scopes.length - 1]!.set(s.name, { c, ty });
+        return;
+      }
+      case "assign": {
+        const tt = this.exprTy(s.target);
+        if (s.target.kind === "index") {
+          const listTy = this.exprTy(s.target.object);
+          if (listTy === "str") return;
+          const elem = tyIsList(listTy) ? tyListElem(listTy) : tt;
+          const l = this.fresh("l");
+          const i = this.fresh("i");
+          this.emit(`{ NList* ${l} = ${this.genExpr(s.target.object)}; int64_t ${i} = ${this.genExpr(s.target.index)};`);
+          this.ind++;
+          let val: string;
+          if (s.op === "=") val = this.coerce(s.value, elem);
+          else {
+            const cur = this.listGet(l, i, elem);
+            val = this.compoundValue(cur, s.op, s.value, elem);
+          }
+          this.emit(`${this.listSet(l, i, elem, val)};`);
+          this.ind--;
+          this.emit("}");
+          return;
+        }
+        const lhs = this.genLValue(s.target);
+        if (lhs === null) return;
+        if (s.op === "=") this.emit(`${lhs} = ${this.coerce(s.value, tt)};`);
+        else this.emit(`${lhs} = ${this.compoundValue(lhs, s.op, s.value, tt)};`);
+        return;
+      }
+      case "expr": {
+        const code = this.genExpr(s.expr);
+        this.emit(`${code};`);
+        return;
+      }
+      case "return": {
+        if (s.value && this.cur) this.emit(`return ${this.coerce(s.value, this.cur.retTy)};`);
+        else this.emit("return;");
+        return;
+      }
+      case "if": {
+        this.emit(`if (${this.genExpr(s.cond)}) {`);
+        this.ind++;
+        this.pushScope();
+        this.genStmts(s.then.stmts);
+        this.popScope();
+        this.ind--;
+        if (s.else) {
+          this.emit("} else {");
+          this.ind++;
+          if (s.else.kind === "block") {
+            this.pushScope();
+            this.genStmts(s.else.stmts);
+            this.popScope();
+          } else {
+            this.genStmt(s.else);
+          }
+          this.ind--;
+        }
+        this.emit("}");
+        return;
+      }
+      case "while": {
+        this.emit(`while (${this.genExpr(s.cond)}) {`);
+        this.ind++;
+        this.pushScope();
+        this.genStmts(s.body.stmts);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+      case "forRange": {
+        const start = this.coerce(s.start, "i64");
+        const end = this.coerce(s.end, "i64");
+        this.pushScope();
+        const v = this.unique("v_" + s.varName);
+        const endTmp = this.fresh("end");
+        this.emit(`for (int64_t ${v} = ${start}, ${endTmp} = ${end}; ${v} < ${endTmp}; ${v}++) {`);
+        this.scopes[this.scopes.length - 1]!.set(s.varName, { c: v, ty: "i64" });
+        this.ind++;
+        this.genStmts(s.body.stmts);
+        this.ind--;
+        this.emit("}");
+        this.popScope();
+        return;
+      }
+      case "forEach": {
+        const itTy = this.exprTy(s.iterable);
+        const elem = tyIsList(itTy) ? tyListElem(itTy) : UNKNOWN;
+        const list = this.fresh("it");
+        const idx = this.fresh("idx");
+        this.emit(`{ NList* ${list} = ${this.genExpr(s.iterable)};`);
+        this.ind++;
+        this.emit(`for (int64_t ${idx} = 0; ${idx} < ${list}->len; ${idx}++) {`);
+        this.ind++;
+        this.pushScope();
+        const v = this.unique("v_" + s.varName);
+        this.emit(`${this.ownType(elem)} ${v} = ${this.listGet(list, idx, elem)};`);
+        this.scopes[this.scopes.length - 1]!.set(s.varName, { c: v, ty: elem });
+        this.genStmts(s.body.stmts);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+      case "break": this.emit("break;"); return;
+      case "continue": this.emit("continue;"); return;
+      case "fail": {
+        if (!s.value) { this.emit('n_fail("failed");'); return; }
+        if (s.value.kind === "ident") { this.emit(`n_fail(${cStr(s.value.name)});`); return; }
+        this.emit(`n_fail_str(${this.genExpr(s.value)});`);
+        return;
+      }
+      case "block": {
+        this.emit("{");
+        this.ind++;
+        this.pushScope();
+        this.genStmts(s.body.stmts);
+        this.popScope();
+        this.ind--;
+        this.emit("}");
+        return;
+      }
+    }
+  }
+
+  private pushScope(): void { this.scopes.push(new Map()); }
+  private popScope(): void { this.scopes.pop(); }
+
+  private compoundValue(lhs: string, op: string, value: Expr, ty: Ty): string {
+    const ch = op[0]!;
+    if (op === "+=" && ty === "str") {
+      return `n_str_concat(${lhs}, ${this.toStringCode(value)})`;
+    }
+    if (ty === "f64") {
+      return `((double)(${lhs}) ${ch} (double)(${this.coerce(value, "f64")}))`;
+    }
+    if (ty === "i64") {
+      return `((int64_t)(${lhs}) ${ch} (int64_t)(${this.coerce(value, "i64")}))`;
+    }
+    return `(${lhs})`;
+  }
+
+  private zero(ty: Ty): string {
+    switch (ty) {
+      case "i64": return "0";
+      case "f64": return "0.0";
+      case "bool": return "false";
+      case "str": return 'n_str_lit("")';
+      case "cstr": return '""';
+      case "void": return "0";
+    }
+    if (tyIsList(ty)) return `n_list_new(${listKind(tyListElem(ty), this.sema)})`;
+    if (this.sema.structs.has(ty)) return `((${this.structName(ty)}){0})`;
+    if (this.sema.classes.has(ty)) return "NULL";
+    if (this.sema.enums.has(ty)) return "0";
+    return "0";
+  }
+
+  private genLValue(e: Expr): string | null {
+    if (e.kind === "ident") {
+      if (e.name === "self" && this.cur?.selfOwner) return "self";
+      const res = this.sema.identRes.get(e);
+      if (res?.kind === "self") return "self";
+      if (res?.kind === "selfField") return `self->${res.name}`;
+      for (let i = this.scopes.length - 1; i >= 0; i--) {
+        const v = this.scopes[i]!.get(e.name);
+        if (v) return v.c;
+      }
+      return null;
+    }
+    if (e.kind === "member") {
+      const res = this.sema.memberRes.get(e);
+      if (!res || res.kind !== "field") return null;
+      const obj = this.genExpr(e.object);
+      if (this.fieldIsPointer(e.object)) return `((${obj})->${e.name})`;
+      return `((${obj}).${e.name})`;
+    }
+    return null;
+  }
+
+  private fieldIsPointer(obj: Expr): boolean {
+    if (obj.kind === "ident" && obj.name === "self" && this.cur?.selfKind === "struct") return true;
+    return this.sema.classes.has(this.exprTy(obj));
+  }
+
+  // ---------- expressions ----------
+
+  private coerce(e: Expr, expected: Ty): string {
+    const actual = this.exprTy(e);
+    let code = this.genExpr(e);
+    if (expected === "f64" && actual === "i64") code = `((double)(${code}))`;
+    else if (expected === "str" && actual === "cstr") code = `n_str_from_cstr(${code})`;
+    else if (expected === "cstr" && actual === "str") code = `n_cstr(${code})`;
+    else if (this.sema.classes.has(expected) && this.sema.classes.has(actual) && expected !== actual) {
+      code = `((${this.className(expected)}*)(${code}))`;
+    }
+    return code;
+  }
+
+  private genArgs(args: Expr[], params: Ty[]): string[] {
+    return args.map((a, i) => (i < params.length ? this.coerce(a, params[i]!) : this.genExpr(a)));
+  }
+
+  private toStringCode(e: Expr): string {
+    const ty = this.exprTy(e);
+    const code = this.genExpr(e);
+    if (ty === "str") return code;
+    if (ty === "i64" || this.sema.enums.has(ty)) return `n_from_i64((int64_t)(${code}))`;
+    if (ty === "f64") return `n_from_f64((double)(${code}))`;
+    if (ty === "bool") return `n_from_bool((bool)(${code}))`;
+    if (ty === "cstr") return `n_str_from_cstr(${code})`;
+    return code;
+  }
+
+  private listGet(list: string, idx: string, elem: Ty): string {
+    if (elem === "f64") return `n_list_get_f(${list}, ${idx})`;
+    if (elem === "bool") return `n_list_get_b(${list}, ${idx})`;
+    if (elem === "str") return `((NStr*)n_list_get_p(${list}, ${idx}))`;
+    if (this.sema.classes.has(elem)) return `((${this.className(elem)}*)n_list_get_p(${list}, ${idx}))`;
+    return `n_list_get_i(${list}, ${idx})`;
+  }
+
+  private listSet(list: string, idx: string, elem: Ty, val: string): string {
+    if (elem === "f64") return `n_list_set_f(${list}, ${idx}, (double)(${val}))`;
+    if (elem === "bool") return `n_list_set_b(${list}, ${idx}, (bool)(${val}))`;
+    if (elem === "str") return `n_list_set_p(${list}, ${idx}, (void*)(${val}))`;
+    if (this.sema.classes.has(elem)) return `n_list_set_p(${list}, ${idx}, (void*)(${val}))`;
+    return `n_list_set_i(${list}, ${idx}, (int64_t)(${val}))`;
+  }
+
+  private pushCall(elem: Ty, list: string, val: string): string {
+    if (elem === "f64") return `n_list_push_f(${list}, (double)(${val}))`;
+    if (elem === "bool") return `n_list_push_b(${list}, (bool)(${val}))`;
+    if (elem === "str") return `n_list_push_p(${list}, (void*)(${val}))`;
+    if (this.sema.classes.has(elem)) return `n_list_push_p(${list}, (void*)(${val}))`;
+    if (elem === "i64" || this.sema.enums.has(elem)) return `n_list_push_i(${list}, (int64_t)(${val}))`;
+    return `n_list_push_p(${list}, (void*)(intptr_t)(${val}))`;
+  }
+
+  private popCall(elem: Ty, list: string): string {
+    if (elem === "f64") return `n_list_pop_f(${list})`;
+    if (elem === "bool") return `n_list_pop_b(${list})`;
+    if (elem === "str") return `((NStr*)n_list_pop_p(${list}))`;
+    if (this.sema.classes.has(elem)) return `((${this.className(elem)}*)n_list_pop_p(${list}))`;
+    if (elem === "i64" || this.sema.enums.has(elem)) return `n_list_pop_i(${list})`;
+    return "0";
+  }
+
+  private printValue(a: Expr): string {
+    const ty = this.exprTy(a);
+    const code = this.genExpr(a);
+    if (ty === "f64") return `n_print_f64((double)(${code}))`;
+    if (ty === "bool") return `n_print_bool((bool)(${code}))`;
+    if (ty === "str") return `n_print_str(${code})`;
+    if (ty === "cstr") return `n_print_cstr(${code})`;
+    if (tyIsList(ty)) return `n_print_list(${code})`;
+    return `n_print_i64((int64_t)(${code}))`;
+  }
+
+  private printCall(args: Expr[]): string {
+    if (args.length === 0) return "n_print_nl()";
+    const parts: string[] = [];
+    args.forEach((a, i) => {
+      if (i > 0) parts.push("n_print_space()");
+      parts.push(this.printValue(a));
+    });
+    parts.push("n_print_nl()");
+    return `(${parts.join(", ")})`;
+  }
+
+  private genExpr(e: Expr): string {
+    switch (e.kind) {
+      case "int": return `((int64_t)${e.value.replace(/_/g, "")}LL)`;
+      case "float": return `(${e.value.replace(/_/g, "")})`;
+      case "bool": return e.value ? "true" : "false";
+      case "str": return `n_str_lit(${cStr(e.value)})`;
+      case "ident": {
+        if (e.name === "self" && this.cur?.selfOwner) return "self";
+        const res = this.sema.identRes.get(e);
+        if (res?.kind === "self") return "self";
+        if (res?.kind === "selfField") return `self->${res.name}`;
+        for (let i = this.scopes.length - 1; i >= 0; i--) {
+          const v = this.scopes[i]!.get(e.name);
+          if (v) return v.c;
+        }
+        return "0";
+      }
+      case "member": {
+        const res = this.sema.memberRes.get(e);
+        if (!res) return "0";
+        if (res.kind === "enumVariant") return `((int64_t)${res.index})`;
+        if (res.kind === "lenProp") return `((int64_t)(${this.genExpr(e.object)})->len)`;
+        if (res.kind === "ns") return "0";
+        const obj = this.genExpr(e.object);
+        if (this.fieldIsPointer(e.object)) return `((${obj})->${e.name})`;
+        return `((${obj}).${e.name})`;
+      }
+      case "index": {
+        const ot = this.exprTy(e.object);
+        const obj = this.genExpr(e.object);
+        const idx = this.genExpr(e.index);
+        if (tyIsList(ot)) return this.listGet(obj, idx, tyListElem(ot));
+        if (ot === "str") return `n_str_at(${obj}, ${idx})`;
+        return "0";
+      }
+      case "unary": {
+        if (e.op === "mut" || e.op === "move") return this.genExpr(e.expr);
+        if (e.op === "-") return `(-(${this.genExpr(e.expr)}))`;
+        if (e.op === "!") return `(!(${this.genExpr(e.expr)}))`;
+        return this.genExpr(e.expr);
+      }
+      case "binary": return this.genBinary(e);
+      case "structInit": {
+        const info = this.sema.structs.get(e.name);
+        if (!info) return "(int64_t)0";
+        const parts: string[] = [];
+        for (const f of e.fields) {
+          const fi = info.fieldMap.get(f.name);
+          if (!fi) continue;
+          parts.push(`.${f.name} = ${this.coerce(f.value, fi.ty)}`);
+        }
+        if (parts.length === 0) return `((${this.structName(e.name)}){0})`;
+        return `((${this.structName(e.name)}){ ${parts.join(", ")} })`;
+      }
+      case "array": {
+        const ty = this.exprTy(e);
+        const elem = tyIsList(ty) ? tyListElem(ty) : UNKNOWN;
+        const l = this.fresh("l");
+        const parts = [`NList* ${l} = n_list_new(${listKind(elem, this.sema)});`];
+        for (const it of e.items) parts.push(`${this.pushCall(elem, l, this.coerce(it, elem))};`);
+        parts.push(`${l};`);
+        return `({ ${parts.join(" ")} })`;
+      }
+      case "call": return this.genCall(e);
+    }
+  }
+
+  private genBinary(e: Extract<Expr, { kind: "binary" }>): string {
+    const op = e.op;
+    let l = this.genExpr(e.left);
+    let r = this.genExpr(e.right);
+    const lt = this.exprTy(e.left);
+    const rt = this.exprTy(e.right);
+    const wantStr = op === "+" && this.exprTy(e) === "str";
+    if (wantStr) {
+      return `n_str_concat(${this.toStringCode(e.left)}, ${this.toStringCode(e.right)})`;
+    }
+    if (op === "&&" || op === "||") {
+      return `((${l}) ${op} (${r}))`;
+    }
+    if (op === "==" || op === "!=") {
+      if (lt === "str" || rt === "str") {
+        const eq = `n_str_eq(${l}, ${r})`;
+        return op === "==" ? eq : `(!${eq})`;
+      }
+      return `((${l}) ${op} (${r}))`;
+    }
+    const numeric = (lt === "f64" || rt === "f64");
+    if (numeric) {
+      l = `((double)(${l}))`;
+      r = `((double)(${r}))`;
+    }
+    return `((${l}) ${op} (${r}))`;
+  }
+
+  private genCall(e: Extract<Expr, { kind: "call" }>): string {
+    const res = this.sema.callRes.get(e);
+    if (!res) return "0";
+    const callee = e.callee;
+    switch (res.kind) {
+      case "func": {
+        const fn = this.sema.funcs.get(res.name);
+        if (!fn) return "0";
+        const args = this.genArgs(e.args, fn.params);
+        return `${this.fnCName(fn.decl)}(${args.join(", ")})`;
+      }
+      case "ctor": {
+        const ctor = this.sema.effectiveCtor(res.cls);
+        const args = this.genArgs(e.args, ctor?.params ?? []);
+        return `nm_${res.cls}_make(${args.join(", ")})`;
+      }
+      case "builtin": return this.genBuiltin(res.name, e);
+      case "method": {
+        if (callee.kind !== "member") return "0";
+        if (res.ownerKind === "class") {
+          const cls = this.sema.classes.get(res.owner)!;
+          const m = cls.methods.get(res.method)!;
+          const recv = this.genExpr(callee.object);
+          const args = this.genArgs(e.args, m.params);
+          const r = this.fresh("r");
+          const ret = this.ownType(m.returnType);
+          const argTypes = [`${this.className(res.owner)}*`, ...m.params.map((p) => this.ownType(p))].join(", ");
+          return `({ ${this.className(res.owner)}* ${r} = (${this.className(res.owner)}*)(${recv}); ((${ret} (*)(${argTypes}))((NV_${res.owner}*)${r}->vt)->m_${res.method})(${[r, ...args].join(", ")}); })`;
+        }
+        const m = this.sema.structs.get(res.owner)!.methods.get(res.method)!;
+        const args = this.genArgs(e.args, m.params);
+        const lv = this.genLValue(callee.object);
+        if (lv !== null) return `${this.methodCName(m)}(&${lv}${args.length ? ", " + args.join(", ") : ""})`;
+        const t = this.fresh("s");
+        return `({ ${this.structName(res.owner)} ${t} = ${this.genExpr(callee.object)}; ${this.methodCName(m)}(&${t}${args.length ? ", " + args.join(", ") : ""}); })`;
+      }
+      case "strMethod": {
+        if (callee.kind !== "member") return "0";
+        return `((int64_t)(${this.genExpr(callee.object)})->len)`;
+      }
+      case "listMethod": {
+        if (callee.kind !== "member") return "0";
+        const ot = this.exprTy(callee.object);
+        const elem = tyIsList(ot) ? tyListElem(ot) : UNKNOWN;
+        const obj = this.genExpr(callee.object);
+        if (res.method === "len") return `((int64_t)(${obj})->len)`;
+        if (res.method === "push") {
+          const l = this.fresh("l");
+          const val = this.coerce(e.args[0]!, elem);
+          return `({ NList* ${l} = ${obj}; ${this.pushCall(elem, l, val)}; })`;
+        }
+        return this.popCall(elem, obj);
+      }
+    }
+  }
+
+  private genBuiltin(name: string, e: Extract<Expr, { kind: "call" }>): string {
+    const args = e.args;
+    const arg = (i: number): Expr | undefined => args[i];
+    const firstTy = (): Ty => (arg(0) ? this.exprTy(arg(0)!) : UNKNOWN);
+    switch (name) {
+      case "print":
+      case "println":
+      case "std.io.print":
+      case "std.io.println":
+        return this.printCall(args);
+      case "input":
+      case "std.io.input":
+        return "n_read_line()";
+      case "len": {
+        const a = arg(0);
+        if (!a) return "0";
+        const t = this.exprTy(a);
+        const code = this.genExpr(a);
+        if (t === "cstr") return `((int64_t)strlen(${code}))`;
+        return `((int64_t)(${code})->len)`;
+      }
+      case "str": {
+        const a = arg(0);
+        if (!a) return 'n_str_lit("")';
+        return this.toStringCode(a);
+      }
+      case "int": {
+        const a = arg(0);
+        if (!a) return "0";
+        const t = this.exprTy(a);
+        const code = this.genExpr(a);
+        if (t === "str") return `n_parse_i64(${code})`;
+        if (t === "cstr") return `n_parse_i64(n_str_from_cstr(${code}))`;
+        return `((int64_t)(${code}))`;
+      }
+      case "float": {
+        const a = arg(0);
+        if (!a) return "0.0";
+        const t = this.exprTy(a);
+        const code = this.genExpr(a);
+        if (t === "str") return `n_parse_f64(${code})`;
+        if (t === "cstr") return `n_parse_f64(n_str_from_cstr(${code}))`;
+        return `((double)(${code}))`;
+      }
+      case "assert": {
+        const cond = arg(0);
+        if (!cond) return "0";
+        const condCode = this.coerce(cond, "bool");
+        const msg = arg(1) ? this.genExpr(arg(1)!) : "NULL";
+        const file = cStr(e.loc.file ?? this.cur?.file ?? this.opts.file ?? "<input>");
+        return `({ if (!(${condCode})) n_assert_fail(${file}, ${e.loc.line}, ${msg}); })`;
+      }
+      case "std.fs.read": return `n_fs_read(${this.coerce(args[0]!, "str")})`;
+      case "std.fs.write": return `n_fs_write(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.fs.exists": return `n_fs_exists(${this.coerce(args[0]!, "str")})`;
+      case "std.cli.args": return "n_args()";
+      case "std.env.get": return `n_env_get(${this.coerce(args[0]!, "str")})`;
+      case "std.time.now_ms": return "n_now_ms()";
+      case "std.time.sleep": return `n_sleep_ms(${this.coerce(args[0]!, "i64")})`;
+      case "std.random.next": return "n_random_next()";
+      case "std.math.sqrt": return `sqrt((double)(${this.coerce(args[0]!, "f64")}))`;
+      case "std.math.floor": return `floor((double)(${this.coerce(args[0]!, "f64")}))`;
+      case "std.math.ceil": return `ceil((double)(${this.coerce(args[0]!, "f64")}))`;
+      case "std.math.sin": return `sin((double)(${this.coerce(args[0]!, "f64")}))`;
+      case "std.math.cos": return `cos((double)(${this.coerce(args[0]!, "f64")}))`;
+      case "std.math.pow": return `pow((double)(${this.coerce(args[0]!, "f64")}), (double)(${this.coerce(args[1]!, "f64")}))`;
+      case "std.math.abs": {
+        const t = this.exprTy(args[0]!);
+        const code = this.genExpr(args[0]!);
+        return t === "f64" ? `fabs((double)(${code}))` : `n_iabs((int64_t)(${code}))`;
+      }
+      case "std.math.min":
+      case "std.math.max": {
+        const t0 = this.exprTy(args[0]!);
+        const t1 = this.exprTy(args[1]!);
+        const a = this.genExpr(args[0]!);
+        const b = this.genExpr(args[1]!);
+        if (t0 === "f64" || t1 === "f64") {
+          return `${name === "std.math.min" ? "fmin" : "fmax"}((double)(${a}), (double)(${b}))`;
+        }
+        return `${name === "std.math.min" ? "n_imin" : "n_imax"}((int64_t)(${a}), (int64_t)(${b}))`;
+      }
+      default:
+        void firstTy;
+        return "0";
+    }
+  }
+}
+
+export function generateC(program: Program, sema: Sema, opts: CGenOptions = {}): CGenResult {
+  return new CGen(program, sema, opts).run();
+}

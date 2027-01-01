@@ -1,0 +1,18 @@
+main {
+    let xs: [i64] = [1, 2, 3]
+    xs.push(4)
+    print("list", xs, "len", xs.len())
+    for x in xs {
+        print("item", x)
+    }
+    let ys = [1.5, 2.5]
+    ys.push(3)
+    print(ys, ys.pop(), ys)
+    let names = ["a", "b"]
+    print(names[1], names.len)
+    let text = "Night"
+    print(text.len(), text[0], "hi " + 3 + " " + true)
+    let empty: [str] = []
+    empty.push("x")
+    print(empty)
+}

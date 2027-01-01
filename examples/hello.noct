@@ -1,0 +1,7 @@
+main {
+    greet("Night")
+}
+
+greet(name) {
+    print("hi", name)
+}

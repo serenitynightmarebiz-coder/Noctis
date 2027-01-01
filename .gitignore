@@ -1,0 +1,11 @@
+node_modules/
+compiler/dist/
+.noctis/
+.tmp-test/
+benchmarks/build/
+site/dist/
+site/test-results/
+site/playwright-report/
+site/tsconfig.tsbuildinfo
+*.o
+*.exe

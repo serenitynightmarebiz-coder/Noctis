@@ -1,0 +1,229 @@
+# Noctis 0.1.0
+
+Noctis is a small systems language that puts two styles in one file. Beginners write
+untyped, garbage-collected code:
+
+```noctis
+main {
+    greet("Night")
+}
+
+greet(name) {
+    print("hi", name)
+}
+```
+
+Experts add types, effect lists, failure sets, and ownership checks to the same file:
+
+```noctis
+needs Console
+
+fn greet(name: str) -> void needs Console {
+    let msg: str = "hi " + name
+    std.io.print(mut msg)
+}
+```
+
+The two styles call each other. A plain function has lenient checks; a function marked `fn`
+must declare the effects and failures it uses.
+
+The language is based on the goals of Blood. It is not source-compatible with Blood, and Blood
+compatibility is not tested in this tree (Blood and rustc are not installed on the build machine).
+Noctis 0.1 compiles through C and gcc, and a separate backend writes WebAssembly for the browser
+playground.
+
+This repository holds a working 0.1 compiler, command line tools, examples, measured benchmarks,
+and a website with a live WebAssembly playground. License: MIT.
+
+- Live site: https://noctis-v0nys3.freebuff.site
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) and [good-first-issues.md](good-first-issues.md)
+
+## Quick start
+
+You need Node 20 or newer (tested on Node 24) and gcc.
+
+```sh
+npm install
+npm run build:compiler
+node compiler/dist/noctis.mjs run examples/hello.noct      # hi Night
+node compiler/dist/noctis.mjs run examples/greet.noct      # hi Night (expert style)
+node compiler/dist/noctis.mjs run examples/classes.noct
+node compiler/dist/noctis.mjs run examples/fib.noct
+
+# or put `noctis` on your PATH
+npm link
+noctis new myapp
+cd myapp
+noctis run main.noct
+noctis test
+```
+
+Setup and test commands:
+
+```sh
+npm test                       # build compiler, then 28 compiler tests (last run: 28 pass, 0 fail)
+node benchmarks/run.mjs        # rebuild and measure fib, sum, sieve (writes benchmarks/results.json)
+```
+
+The npm package is not published. Use the checkout or `npm link`.
+
+### Install script
+
+`scripts/install.sh` copies or clones the source, builds the compiler, and puts
+a `noctis` command in `$HOME/.local/bin` (override with `NOCTIS_HOME` and
+`NOCTIS_BIN_DIR`). It needs Node 20 or newer, npm, gcc, git, and tar.
+
+```sh
+./scripts/install.sh                 # install from this checkout
+./scripts/install.sh <git-url>       # clone that URL, then install
+```
+
+The public repository URL is not set yet, so the one-liner today runs from a
+checkout or takes a folder or git URL as the argument:
+
+```sh
+bash path/to/noctis/scripts/install.sh path/to/noctis
+export PATH="$HOME/.local/bin:$PATH"
+noctis --version
+```
+
+It was tested from a fresh home folder in `/tmp` on this machine. See
+`CONTRIBUTING.md` for the browser library notes used to run the site tests.
+
+## Feature matrix
+
+| Area | State |
+|---|---|
+| Plain and typed styles in one file | Works; `examples/greet.noct` |
+| Types `i64`, `f64`, `bool`, `str`, `cstr`, `void`, `[T]`, structs, classes, enums | Works |
+| Classes: single inheritance, virtual methods, constructors | Works; `examples/classes.noct` |
+| Lists and text: `len`, `push`, `pop`, index, `+` | Works; `examples/lists.noct` |
+| Control flow: `if`, `while`, `for a..b`, `break`, `continue`, `return`, `fail` | Works |
+| Effects: `Console`, `FileSystem`, `Env`, `Clock`, `Random` | Checked on `fn`; `needs` added by `noctis fix` |
+| `fails` sets and `move`/`const` checks | Checked; a `fail` stops the program (no error values yet) |
+| Memory | Managed heap with a conservative mark-sweep collector; no manual control yet |
+| Built-ins | `print`/`println`, `len`, `str`, `int`, `float`, `assert`, `input`, `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.random`, `std.math` |
+| C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link`; C only, C++ untested |
+| CLI | `new`, `check`, `test`, `build`, `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, REPL, `migrate` (message only) |
+| Incremental check and selective tests | Works; caches in `.noctis/` |
+| WebAssembly backend and playground | Works for a subset; see the Playground docs page |
+| Benchmarks | Measured against C; Rust is not measured (no rustc) |
+| Website | Astryx + Vite; home, docs with URLs, playground, install, benchmarks, roadmap |
+| Not in 0.1 | Interfaces with default methods, operator overloading, generics, properties, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts/proofs, debugger, profiler, LSP, packages, mobile targets, agents/MCP, `debug`/`profile`/`tune`/`bind`/`lsp` commands |
+
+`docs/roadmap.md` and the site Roadmap page list the full working, partial, and planned sets.
+`docs/spec.md` holds the language rules; `docs/architecture.md` explains the compiler and caches.
+
+## Command line
+
+```text
+noctis new <name> [--template cli|game|web]
+noctis check [files] [--json] [--lint] [--no-cache]
+noctis test [files] [--json] [--force] [--no-cache]
+noctis build <file> [-o out] [--emit c] [--target c|wasm] [--opt 0-3] [--lib] [--link file.c]
+noctis run <file> [-- args...]
+noctis fmt [files] [--check]
+noctis lint [files]
+noctis fix [files]
+noctis doc [files]
+noctis explain <code>
+noctis guide
+noctis migrate
+noctis                      # REPL
+```
+
+Errors print as `file:line:col: error CODE: message` with a `help:` line when a fix is known.
+`--json` returns the same fields as a JSON object. `noctis explain <code>` prints an explanation
+and example for each diagnostic code (E000 to W001).
+
+## Measured results
+
+Measured on 2027-01-01 with Node v24.22.1 and gcc 13.3.0, x86 Linux, no rustc installed.
+Wall-clock milliseconds per whole process; one warm-up run is not counted. Full method and raw
+timings are in `benchmarks/RESULTS.md` and `benchmarks/results.json`.
+
+| Benchmark | Noctis min / median ms | C min / median ms | Rust | Noctis / C | Output |
+|---|---|---|---|---|---|
+| fib | 11.2 / 12.35 | 11.39 / 11.89 | not run | 0.98x | `832040` |
+| sum | 73.22 / 79.22 | 79.19 / 86.84 | not run | 0.92x | `3749999775000003` |
+| sieve | 38.5 / 42.91 | 15.5 / 16 | not run | 2.48x | `78498` |
+
+Both the Noctis and C rows compile with gcc -O2 (`noctis build --opt 2`). Noctis writes C, so this
+measures generated C plus the small runtime, not a separate machine-code generator. fib and sum
+are within run-to-run noise of C. The sieve is slower because Noctis uses a growable,
+garbage-collected list of bools while C uses one malloc'd byte array.
+
+The command line tool builds native programs at `-O0` by default so the conservative collector
+can scan the stack safely. `--opt 2` is for allocation-light programs and benchmarks.
+
+Incremental check and selective tests were timed once in `examples/project` on the same machine:
+
+| Action | Measured |
+|---|---|
+| First `noctis check` | 11.2 ms |
+| Cached `noctis check` | 1.1 ms |
+| First `noctis test` (3 tests, includes binary build) | 253 ms (198 ms build) |
+| Second `noctis test` (no changes) | 12 ms, all 3 skipped |
+| `noctis test` after changing `square` only | 2 tests ran, 1 skipped; 254.8 ms total (219 ms rebuild) |
+
+These are single measurements on a development machine, not a specification. Repeat
+`node benchmarks/run.mjs` on your hardware before you rely on the numbers.
+
+## Website
+
+The site in `site/` uses `@astryxdesign/core`, Vite, and React. It has a home page, docs pages at
+`/docs/<slug>` (browser back and forward work), a playground that compiles Noctis to WebAssembly
+in the browser, install steps, the measured benchmarks, and the roadmap. The theme is dark navy
+with an amber accent and no gradients.
+
+```sh
+cd site
+npm install
+npm run build                  # tsc -b && vite build
+npm run dev                    # http://localhost:3000
+npx astryx theme build src/theme.ts
+npx astryx doctor --built dist # 15 pass, 1 warn (TypeScript 7 note), 0 fail
+npm test                       # Playwright site tests
+```
+
+The site tests in `site/tests/site.spec.ts` need a Chromium that can start:
+`npx playwright install --with-deps chromium`. The build machine had no root access and no
+browser libraries, so Chromium and local copies of the needed Debian libraries and fonts were
+put in `/tmp` and Playwright ran with `LD_LIBRARY_PATH` and `FONTCONFIG_FILE`. With that setup
+the spec passed 6 of 6 tests against the dev server on this machine. To rerun on your machine,
+use a desktop Linux, macOS, or Windows browser with `npx playwright test` in `site/`.
+
+Production is deployed from `freebuff-site.json`, which serves `site/worker.mjs` and the built
+`site/dist` folder as a single-page app. The production URL is
+https://noctis-v0nys3.freebuff.site. The preview URL is
+https://noctis-v0nys3-preview.freebuff.site.
+
+## Layout
+
+```text
+compiler/src/       TypeScript compiler, CLI, runtime C, C and WASM backends
+compiler/test/      Node test suite
+examples/           Runnable programs, C interop, and the incremental project demo
+benchmarks/         Scripts, sources (Noctis, C, Rust), results.json, RESULTS.md
+docs/               spec.md, architecture.md, roadmap.md
+skills/noctis/      Agent skill file for Noctis
+site/               Astryx + Vite website and its Playwright spec
+scripts/            Compiler build, WASM smoke test, install.sh
+```
+
+## Limits and rough edges
+
+- 0.1 checks many things but lacks the larger design: no interfaces, generics, operator
+  overloading, properties, error values, manual memory control, contracts, or standard library
+  batteries beyond the list above.
+- The collector is conservative over the C stack and runs at `-O0` by default. `--opt 2` is
+  exercised only by the sieve benchmark.
+- The WebAssembly backend is a separate code path and supports a subset (`print`, numbers, bools,
+  text values, control flow, calls). Classes, structs, lists, and text joins are not in it.
+- Rust benchmarks do not run without rustc. Blood compatibility and C++ linking are not tested.
+- `fmt` only trims whitespace; the REPL does not keep variables between lines; `migrate` has
+  nothing to migrate yet.
+- `debug`, `profile`, `tune`, `bind`, and `lsp` print that they are not implemented and exit 2.
+- Only Linux was tested. macOS and Windows are not tested.
+- The npm package is not published, and no public repository URL is set in the project files.
+  The install script takes a folder or git URL as its argument until a public URL exists.

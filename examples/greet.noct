@@ -1,0 +1,11 @@
+// Typed, expert style. Mix plain code and typed code in one program.
+needs Console
+
+fn greet(name: str) -> void needs Console {
+    let msg: str = "hi " + name
+    std.io.print(mut msg)
+}
+
+main {
+    greet("Night")
+}

@@ -1,0 +1,96 @@
+# Noctis 0.1 language specification
+
+This is the implemented subset. Anything not listed here is either rejected by the parser with
+E097/E098 or is not checked yet.
+
+## Source and grammar
+
+- Files end in `.noct` and are UTF-8. Line comments start with `//`.
+- A program is a list of declarations: functions, plain functions, structs, classes, enums,
+  `extern "C"` declarations, `export` functions, `test` blocks, and `import "file.noct"`.
+- Declarations are order-independent inside a project. `import` loads a file relative to the
+  importing file; names become available directly. Cycles are E061, missing files E060,
+  duplicate names E020.
+- Statements end at a newline or `;`. Blocks use `{ }`.
+
+## Two function styles
+
+- `fn name(a: T, ...) -> R needs E1, E2 fails F1 { ... }` is strict. Effect and failure lists are
+  required for `print`, `std.fs.*`, `std.cli.args`, `std.env.get`, `std.time.*`, `std.random.next`,
+  and `fail`. A missing effect is E040; a missing failure set is E041.
+- `name(a, b) { ... }` is plain. Parameters infer their types from call sites. Effects and
+  failures are not checked on plain functions, and `main` is always lenient.
+- Plain and strict functions can call each other. A strict function calling a plain function
+  inherits the plain function's effects.
+
+## Types
+
+`i64`, `f64`, `bool`, `str`, `cstr`, `void`, `[T]`, `struct` values, `class` references, and
+enums (declaration and checking; enum values are not constructible in 0.1).
+
+- `let x = ...` infers a type; `let x: T = ...` fixes it. `const` forbids reassignment (E051).
+- `move x` hands a value to a call; using it afterward is E050.
+- Text joins with `+`; the right side may be `str`, `i64`, `f64`, or `bool` and is converted.
+- Lists are growable and indexable with `len()`, `push(value)`, `pop()`, and `xs[i]`. Lists of
+  struct values and lists of `void` are errors. Out-of-range indexes stop the program.
+- `i64` arithmetic is 64-bit; `/` and `%` by zero stop the program. `f64` uses IEEE double.
+- Structs are value types with methods `fn m(self)`. Classes are reference types with single
+  inheritance (`class Dog extends Animal`), virtual methods, and a `fn new(...)` constructor.
+  A base constructor with no parameters runs automatically before the derived one. Access is
+  through `self`.
+
+## Control flow
+
+`if`/`else`, `while`, `for i in a..b` (exclusive end), `break`, `continue`, `return`, and
+`fail [message]`. In a strict function, `fail` is allowed only when the header lists a failure
+(E041). In 0.1 `fail` prints a message and exits with code 1; there are no recoverable error
+values.
+
+## Effects
+
+| Effect | Calls that need it |
+|---|---|
+| `Console` | `print`, `println`, `input`, `std.io.print`, `std.io.println`, `std.io.input` |
+| `FileSystem` | `std.fs.read`, `std.fs.write`, `std.fs.exists` |
+| `Env` | `std.cli.args`, `std.env.get` |
+| `Clock` | `std.time.now_ms`, `std.time.sleep` |
+| `Random` | `std.random.next` |
+
+`std.math.*` needs no effect.
+
+## Memory
+
+All strings, lists, and class objects are allocated on a managed heap by the C runtime. The
+collector is a conservative mark-sweep: it scans the C stack (with spilling of registers around
+entry, via `setjmp` in the runtime) and the payload words of live allocations for pointers into
+the allocation table, marks reachable objects, and frees the rest. It does not know static types.
+`NOCTIS_GC_STRESS=1` collects on every allocation; `NOCTIS_GC_STATS=1` prints allocation counts.
+
+Programs build at gcc `-O0` by default because the conservative stack scan is only verified at
+`-O0` and in the sieve benchmark at `--opt 2`. There are no manual free, arenas, raw pointers,
+unchecked blocks, or per-frame limits in 0.1.
+
+## C ABI
+
+- `extern "C" fn name(a: i64, b: f64, ...) -> T` declares a C function. It needs no body.
+- `export fn name(...) -> T` exposes a C symbol with the plain name. Build with `--lib` when
+  there is no `main`.
+- Boundary types are `i64`, `f64`, `bool`, `cstr`, and `void`. `str` converts to `cstr` at a C
+  call. Anything else is E095.
+- `--link file.c` (or `.cpp`/`.cc`, compiled with g++) adds files to the link. Only C linking is
+  covered by tests.
+
+## Diagnostics
+
+Syntax and type errors use codes E000 to E003, E010, E020 to E022, E030 to E037, E040, E041,
+E050, E051, E053, E060, E061, E070, E090, E095, E097, E098, and W001. `noctis explain <code>`
+prints the meaning and an example. Errors print with file, line, column, and an optional
+`help:` fix. `--json` gives `{ ok, diagnostics: [{ code, severity, message, line, column, file,
+fix? }] }`.
+
+## Not in 0.1
+
+Interfaces with default methods, traits, `impl`, namespaces, operator overloading, generics,
+properties, maps, JSON, HTTP, dates, regex, SQLite, game helpers, contracts, proofs, SIMD,
+debuggers, and profilers. The parser reports E097/E098 for unsupported declarations, and code
+that is outside the WebAssembly subset reports E090 in the browser playground.

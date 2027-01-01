@@ -1,0 +1,13 @@
+import "math.noct"
+
+test "add works" {
+    assert(add(2, 3) == 5)
+}
+
+test "square works" {
+    assert(square(4) == 16)
+}
+
+test "square of a negative number is positive" {
+    assert(square(-3) == 9)
+}

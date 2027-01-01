@@ -1,0 +1,170 @@
+{
+  "date": "2027-01-01T10:19:45.166Z",
+  "machine": {
+    "platform": "linux",
+    "arch": "x64",
+    "node": "v24.22.1",
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "rustc": null
+  },
+  "method": {
+    "noctis": "noctis build --opt 2 (Noctis compiler emits C, gcc -O2 compiles it)",
+    "c": "gcc -O2 -std=gnu11",
+    "rust": "rustc -O (only when rustc is installed)",
+    "timing": "wall clock around the whole process (includes startup); one warm-up run, then the listed runs; min and median in ms"
+  },
+  "benchmarks": [
+    {
+      "name": "fib",
+      "description": "Recursive fibonacci(30), whole numbers",
+      "builds": {
+        "noctis": {
+          "ok": true,
+          "ms": 417.7
+        },
+        "c": {
+          "ok": true,
+          "ms": 198.48
+        },
+        "rust": {
+          "ok": false,
+          "skipped": true,
+          "reason": "rustc was not found on this machine"
+        }
+      },
+      "runs": {},
+      "implementations": {
+        "noctis": {
+          "min": 11.2,
+          "median": 12.35,
+          "times": [
+            14.91,
+            11.2,
+            14.7,
+            12.15,
+            12.35
+          ],
+          "output": "832040"
+        },
+        "c": {
+          "min": 11.39,
+          "median": 11.89,
+          "times": [
+            13.02,
+            15.35,
+            11.89,
+            11.39,
+            11.39
+          ],
+          "output": "832040"
+        }
+      },
+      "outputs": {
+        "noctis": "832040",
+        "c": "832040"
+      },
+      "outputsMatch": true
+    },
+    {
+      "name": "sum",
+      "description": "Loop over 50,000,000 whole numbers",
+      "builds": {
+        "noctis": {
+          "ok": true,
+          "ms": 296.45
+        },
+        "c": {
+          "ok": true,
+          "ms": 131.23
+        },
+        "rust": {
+          "ok": false,
+          "skipped": true,
+          "reason": "rustc was not found on this machine"
+        }
+      },
+      "runs": {},
+      "implementations": {
+        "noctis": {
+          "min": 73.22,
+          "median": 79.22,
+          "times": [
+            106.44,
+            79.22,
+            86.63,
+            78.71,
+            73.22
+          ],
+          "output": "3749999775000003"
+        },
+        "c": {
+          "min": 79.19,
+          "median": 86.84,
+          "times": [
+            87.03,
+            86.84,
+            85.48,
+            79.19,
+            96.88
+          ],
+          "output": "3749999775000003"
+        }
+      },
+      "outputs": {
+        "noctis": "3749999775000003",
+        "c": "3749999775000003"
+      },
+      "outputsMatch": true
+    },
+    {
+      "name": "sieve",
+      "description": "Sieve of Eratosthenes up to 1,000,000 (list of bool in Noctis)",
+      "builds": {
+        "noctis": {
+          "ok": true,
+          "ms": 453.24
+        },
+        "c": {
+          "ok": true,
+          "ms": 193.34
+        },
+        "rust": {
+          "ok": false,
+          "skipped": true,
+          "reason": "rustc was not found on this machine"
+        }
+      },
+      "runs": {},
+      "implementations": {
+        "noctis": {
+          "min": 38.5,
+          "median": 42.91,
+          "times": [
+            42.91,
+            38.5,
+            55.54
+          ],
+          "output": "78498"
+        },
+        "c": {
+          "min": 15.5,
+          "median": 16,
+          "times": [
+            16,
+            16.08,
+            15.5
+          ],
+          "output": "78498"
+        }
+      },
+      "outputs": {
+        "noctis": "78498",
+        "c": "78498"
+      },
+      "outputsMatch": true
+    }
+  ],
+  "notes": [
+    "rustc was not found on this machine; Rust numbers are absent, not estimated."
+  ]
+}

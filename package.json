@@ -1,0 +1,22 @@
+{
+  "name": "noctis",
+  "version": "0.1.0",
+  "description": "Noctis programming language compiler and command line tools",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "noctis": "./compiler/dist/noctis.mjs"
+  },
+  "scripts": {
+    "build:compiler": "node scripts/build-compiler.mjs",
+    "build": "npm run build:compiler",
+    "noctis": "node compiler/dist/noctis.mjs",
+    "test": "npm run build:compiler && node --test compiler/test/*.test.mjs",
+    "bench": "node benchmarks/run.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}

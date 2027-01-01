@@ -1,0 +1,65 @@
+# Noctis roadmap
+
+This list matches the site Roadmap page. An item is in "Working" only when a test or a measured
+run covers it.
+
+## Working in 0.1
+
+- Compiler in TypeScript: lexer, parser, type checker, C backend, WebAssembly backend.
+- Plain style with inference and strict typed style with `needs`/`fails`, `move` checks, and
+  `const` checks, mixed in one file.
+- Structs (value types), classes with single inheritance, virtual methods, and constructors,
+  enums, lists, text, `for`/`while`/`if`, `break`/`continue`, `return`, `fail`.
+- Built-ins: `print`, `len`, `str`, `int`, `float`, `assert`, `input`. `std`: `io`, `fs`, `cli`,
+  `env`, `time`, `random`, `math`.
+- Conservative mark-sweep collector with `NOCTIS_GC_STRESS` and `NOCTIS_GC_STATS`.
+- C interop: `extern "C"` calls, `export` functions, C ABI checks, and C linking. Tests call C
+  and export to C.
+- CLI: `new` (cli, game, web templates), `check`, `test`, `build`, `run`, `fmt` (minimal),
+  `lint`, `fix`, `doc`, `explain`, `guide`, REPL, version, help.
+- Incremental check cache and dependency-hashed selective test cache in `.noctis/`.
+- Browser playground with real WebAssembly compilation, five examples, and a 3 second loop
+  guard.
+- Measured benchmarks against C with results on the Benchmarks page. Rust runs only when rustc
+  exists.
+- Linux with Node 24 and gcc 13 is tested. macOS and Windows are not tested.
+
+## Partial or untested
+
+- C++ interop: C++ files can be linked when they expose C ABI symbols, but only C is tested.
+  Blood compatibility is not demonstrated because Blood is not installed here.
+- Standard library: core functions exist, but the larger battery (maps, JSON, HTTP, dates,
+  regex, SQLite, logging, paths, game helpers) is not built.
+- Memory control: managed heap only. Experts have effects and move checks, not raw pointers,
+  arenas, custom collectors, or unchecked blocks.
+- Formatter: trims trailing whitespace and extra blank lines only. It does not re-indent.
+- REPL: each line runs alone. Variables do not carry over.
+- Fails: failure sets are checked statically, but a fail stops the program. Recoverable error
+  values are not built.
+- Diagnostics: JSON output exists for check, lint, test, and build. LSP and editor diagnostics
+  are not built.
+- Migrate: edition 2027 is the only edition, so there is nothing to migrate yet.
+
+## Not started
+
+- Interfaces with default methods, properties, operator overloading (`Vec2 + Vec2`), generic
+  classes and functions.
+- Maps, JSON, HTTP client and server, dates, regex, SQLite, logging, paths, CLI helpers, game
+  basics (Vec2, Vec3, input, audio, window, UI).
+- Managed arenas per frame, scope freeing, custom allocators and collectors, raw pointers and
+  unchecked, per-frame memory limits with tests.
+- Optional contracts with `requires` and `ensures`, refinement types, opt-in proofs, property
+  tests with shrinking, model checking.
+- Effects that let tests swap the file system, clock, and network.
+- Debugger with breakpoints, profiler and `tune` commands, SIMD hot-loop types, auto-parallel
+  loops where provably safe.
+- Game hot reload of code and assets; Android and iOS as real compile targets.
+- `noctis bind` for C headers and Rust libraries; unchanged Blood compilation and Blood interop
+  with a real Blood install.
+- Packages from git URLs and local folders with a generated package site; no central registry.
+- Offline agent skill file, MCP server with check and run tools, LSP, VS Code and Zed extensions.
+  (The skill file exists at `skills/noctis/SKILL.md`; the MCP server and editor extensions do
+  not.)
+
+The design rule for every item: each area gets a built-in path, a custom path, and a manual
+path. Beginners never manage memory or setup. Experts control memory, effects, and errors.

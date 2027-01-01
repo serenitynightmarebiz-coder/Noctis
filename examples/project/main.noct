@@ -1,0 +1,7 @@
+import "math.noct"
+import "tests.noct"
+
+main {
+    print("2 + 3 =", add(2, 3))
+    print("square(7) =", square(7))
+}
