@@ -198,6 +198,11 @@ Built in:
     std.str.trim, upper, lower -> str
     std.str.contains(text, sub), starts_with, ends_with -> bool
     std.str.replace(text, from, to) -> str
+    std.map.new() -> Map
+    std.map.set(m, key, text), set_i64(m, key, n)
+    std.map.get(m, key, default) -> str, get_i64(m, key, default) -> i64
+    std.map.has(m, key), delete(m, key) -> bool
+    std.map.keys(m) -> [str], len(m) -> i64
     std.log.info(text), std.log.warn(text), std.log.error(text)
     std.random.next() -> i64
     std.math.sqrt, floor, ceil, sin, cos, pow, abs, min, max

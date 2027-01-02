@@ -122,7 +122,7 @@ More runnable programs are in [`examples/`](examples/) and in the [tour](docs/to
 | OOP | Single inheritance, virtual methods, constructors, operator overloading, properties |
 | Control flow | `if`, `while`, `for a..b`, `for x in list`, `break`, `continue`, `return`, `fail` |
 | Effects | `Console`, `FileSystem`, `Env`, `Clock`, `Random`, `Network` (checked on `fn`) |
-| Standard library | `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.date`, `std.path`, `std.log`, `std.random`, `std.math`, `std.json` (indexed lookup), `std.regex` (cached POSIX patterns), `std.http`, `std.mem` |
+| Standard library | `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.date`, `std.path`, `std.str`, `std.map` (hash map), `std.log`, `std.random`, `std.math`, `std.json` (indexed lookup), `std.regex` (cached POSIX patterns), `std.http`, `std.mem` |
 | C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link` |
 | Memory | Built-in mark-sweep collector with stress mode and stats |
 | Editions | `edition 0.1` and `edition 0.2`, stability tests, warnings that name replacements |
@@ -131,7 +131,7 @@ More runnable programs are in [`examples/`](examples/) and in the [tour](docs/to
 | Caches | Incremental check cache, selective test cache, `run` binary cache under `.noctis/` |
 | Backends | C (gcc, default), experimental LLVM (clang, scalar/text/list subset), WebAssembly (playground subset) |
 
-Not built yet: interfaces with default methods, generics, maps, a JSON tree type, dates and paths beyond `std.date` and `std.path`, SQLite, game helpers, contracts and proofs, a debugger, profiler, LSP, packages, mobile targets, and an MCP server. See [`docs/limits.md`](docs/limits.md) for the full list.
+Not built yet: interfaces with default methods, generics, a JSON tree type, SQLite, game helpers, contracts and proofs, a debugger, profiler, LSP, packages, mobile targets, and an MCP server. See [`docs/limits.md`](docs/limits.md) for the full list.
 
 ## Learn Noctis
 

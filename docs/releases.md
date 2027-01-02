@@ -8,9 +8,9 @@ Each release has a `.tar.gz` and a `.zip`, and the workflow runs the test suite 
 Not released yet. Planned for this release:
 
 - Faster standard library, measured against Blood 0.0.30: the exact decimal `float()` parser, a one-pass JSON index cache, and cached regex patterns. On 2027-01-02 the C backend was faster than Blood on all three ported tasks.
-- New standard library calls: `std.date`, `std.path`, `std.str` and `std.log`.
+- New standard library calls: `std.date`, `std.path`, `std.str`, `std.map` (hash map) and `std.log`.
 - New README, crescent moon logo and the ["How to code in Noctis"](learn.md) course.
-- Still to come before the tag: maps, interfaces with default methods, generics and recoverable error values.
+- Still to come before the tag: interfaces with default methods, generics and recoverable error values.
 
 ## 0.1.0
 

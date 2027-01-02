@@ -357,6 +357,7 @@ pt
 | `std.path.join`, `dirname`, `basename`, `ext` | none | Work with paths as text |
 | `std.str.split`, `trim`, `upper`, `lower`, `replace` | none | Text helpers |
 | `std.str.contains`, `starts_with`, `ends_with` | none | Text checks |
+| `std.map.new`, `set`, `set_i64`, `get`, `get_i64`, `has`, `delete`, `keys`, `len` | none | Hash map with text keys; `Map` type |
 | `std.log.info`, `std.log.warn`, `std.log.error` | `Console` | Write a timed log line to the error output |
 | `std.random.next() -> i64` | `Random` | Pseudo random number |
 | `std.math.sqrt`, `floor`, `ceil`, `sin`, `cos`, `pow`, `abs` | none | Math helpers |

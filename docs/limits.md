@@ -43,13 +43,15 @@ object/array string, `has`, `keys`, `get_str`/`get_raw`/`get_i64`/`get_f64`/`get
 on a flat top-level object, cached index), `std.regex` (`is_match`/`find`/`replace`, POSIX
 extended regex, compiled patterns cached), `std.date` (UTC `now_ms`, `format`, `parse`),
 `std.path` (`join`, `dirname`, `basename`, `ext`), `std.str` (`split`, `trim`, `upper`, `lower`,
-`contains`, `starts_with`, `ends_with`, `replace`), `std.log` (`info`/`warn`/`error` to stderr),
+`contains`, `starts_with`, `ends_with`, `replace`), `std.map` (open-addressed hash map with text
+keys and text or `i64` values, type `Map`; `new`, `set`, `set_i64`, `get`, `get_i64`, `has`,
+`delete`, `keys`, `len`), `std.log` (`info`/`warn`/`error` to stderr),
 `std.http` (`get`/`post`), `std.mem.live_bytes`/`live_objects`.
 
-Not built in: maps, a JSON DOM/parse tree or nested member lookup, a compiled
+Not built in: a JSON DOM/parse tree or nested member lookup, a compiled
 regex handle value in the language (the runtime caches patterns), text indexing/splitting,
 SQLite, game helpers (Vec2/Vec3, input, audio, window, UI). New `std.date`, `std.path`
-and `std.log` calls work on the C backend only; the LLVM path gives E160 for them.
+and `std.log` and `std.map` calls work on the C backend only; the LLVM path gives E160 for them.
 
 ## Interop and platforms
 

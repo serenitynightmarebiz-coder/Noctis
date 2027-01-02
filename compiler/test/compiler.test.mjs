@@ -676,3 +676,40 @@ test("std.str helpers split, trim, case, search and replace", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("std.map stores, finds, updates and deletes keys", () => {
+  const dir = tmp();
+  try {
+    const p = write(dir, "map.noct", `main {
+    let m = std.map.new()
+    std.map.set(m, "a", "one")
+    std.map.set(m, "b", "two")
+    std.map.set(m, "a", "uno")
+    print(std.map.len(m), std.map.get(m, "a", "-"), std.map.get(m, "zz", "-"))
+    print(std.map.has(m, "b"), std.map.delete(m, "b"), std.map.has(m, "b"))
+    std.map.set_i64(m, "n", 42)
+    print(std.map.get_i64(m, "n", 0), std.map.get_i64(m, "none", 7))
+    for i in 0..1000 {
+        std.map.set_i64(m, "k" + i, i * 2)
+    }
+    let sum = 0
+    for i in 0..1000 {
+        sum += std.map.get_i64(m, "k" + i, 0)
+    }
+    for i in 0..500 {
+        std.map.delete(m, "k" + i)
+    }
+    let sum2 = 0
+    for i in 0..1000 {
+        sum2 += std.map.get_i64(m, "k" + i, 0)
+    }
+    print(sum, sum2, std.map.len(m))
+}
+`);
+    const r = cli(["run", p, "--target", "c"], { cwd: dir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "2 uno -\ntrue true false\n42 7\n999000 749500 502");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

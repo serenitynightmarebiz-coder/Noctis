@@ -296,6 +296,7 @@ class CGen {
   private ownType(t: Ty): string {
     if (t === UNKNOWN) return "int64_t";
     if (t === "raw") return "NRaw*";
+    if (t === "Map") return "NMap*";
     if (tyIsList(t)) return "NList*";
     if (this.sema.structs.has(t)) return this.structName(t);
     if (this.sema.classes.has(t)) return this.className(t) + "*";
@@ -695,7 +696,7 @@ class CGen {
   // ---------- GC roots, scope freeing, and loop arenas ----------
 
   private isGcTy(t: Ty): boolean {
-    return t === "str" || tyIsList(t) || this.sema.classes.has(t);
+    return t === "str" || t === "Map" || tyIsList(t) || this.sema.classes.has(t);
   }
 
   private gcLeafPaths(t: Ty, base: string, sep: "." | "->" = "."): string[] {
@@ -1534,6 +1535,15 @@ class CGen {
       case "std.path.dirname": return `n_path_dirname(${this.coerce(args[0]!, "str")})`;
       case "std.path.basename": return `n_path_basename(${this.coerce(args[0]!, "str")})`;
       case "std.path.ext": return `n_path_ext(${this.coerce(args[0]!, "str")})`;
+      case "std.map.new": return "n_map_new()";
+      case "std.map.set": return `n_map_set(${this.coerce(args[0]!, "Map")}, ${this.coerce(args[1]!, "str")}, ${this.coerce(args[2]!, "str")})`;
+      case "std.map.get": return `n_map_get(${this.coerce(args[0]!, "Map")}, ${this.coerce(args[1]!, "str")}, ${this.coerce(args[2]!, "str")})`;
+      case "std.map.has": return `n_map_has(${this.coerce(args[0]!, "Map")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.map.delete": return `n_map_delete(${this.coerce(args[0]!, "Map")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.map.keys": return `n_map_keys(${this.coerce(args[0]!, "Map")})`;
+      case "std.map.len": return `n_map_len(${this.coerce(args[0]!, "Map")})`;
+      case "std.map.set_i64": return `n_map_set_i64(${this.coerce(args[0]!, "Map")}, ${this.coerce(args[1]!, "str")}, ${this.coerce(args[2]!, "i64")})`;
+      case "std.map.get_i64": return `n_map_get_i64(${this.coerce(args[0]!, "Map")}, ${this.coerce(args[1]!, "str")}, ${this.coerce(args[2]!, "i64")})`;
       case "std.str.split": return `n_str_split(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
       case "std.str.trim": return `n_str_trim(${this.coerce(args[0]!, "str")})`;
       case "std.str.upper": return `n_str_upper(${this.coerce(args[0]!, "str")})`;

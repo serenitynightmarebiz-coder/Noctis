@@ -494,6 +494,104 @@ static void n_print_list(NList *l) {
   putchar(']');
 }
 
+/* ---- maps (text keys and text values, open-addressed hash table) ---- */
+typedef struct NMap { size_t cap; size_t count; NStr **keys; NStr **vals; } NMap;
+static const uint32_t n_map_desc[] = { offsetof(NMap, keys), offsetof(NMap, vals) };
+static uint64_t n_map_hash(NStr *k) {
+  uint64_t h = 1469598103934665603ULL;
+  const unsigned char *p = (const unsigned char *)n_cstr(k);
+  int64_t n = k ? k->len : 0;
+  for (int64_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+  return h;
+}
+static bool n_map_keq(NStr *a, NStr *b) {
+  if (a == b) return true;
+  if (!a || !b) return false;
+  return a->len == b->len && (a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0);
+}
+static NMap *n_map_new(void) {
+  NMap *m = (NMap *)n_gc_alloc_desc(sizeof(NMap), N_SCAN_DESC, n_map_desc, 2);
+  m->cap = 8; m->count = 0;
+  m->keys = (NStr **)n_gc_alloc_ptr_array(8 * sizeof(NStr *));
+  m->vals = (NStr **)n_gc_alloc_ptr_array(8 * sizeof(NStr *));
+  return m;
+}
+static void n_map_grow(NMap *m) {
+  size_t nc = m->cap * 2;
+  NStr **nk = (NStr **)n_gc_alloc_ptr_array(nc * sizeof(NStr *));
+  NStr **nv = (NStr **)n_gc_alloc_ptr_array(nc * sizeof(NStr *));
+  for (size_t i = 0; i < m->cap; i++) {
+    if (!m->keys[i]) continue;
+    size_t s = (size_t)n_map_hash(m->keys[i]) & (nc - 1);
+    while (nk[s]) s = (s + 1) & (nc - 1);
+    nk[s] = m->keys[i];
+    nv[s] = m->vals[i];
+  }
+  m->keys = nk; m->vals = nv; m->cap = nc;
+}
+static void n_map_set(NMap *m, NStr *key, NStr *val) {
+  if (!m) n_fail("map is null");
+  if ((m->count + 1) * 2 >= m->cap) n_map_grow(m);
+  size_t mask = m->cap - 1;
+  size_t s = (size_t)n_map_hash(key) & mask;
+  for (;;) {
+    if (!m->keys[s]) { m->keys[s] = key; m->vals[s] = val; m->count++; return; }
+    if (n_map_keq(m->keys[s], key)) { m->vals[s] = val; return; }
+    s = (s + 1) & mask;
+  }
+}
+static NStr *n_map_get(NMap *m, NStr *key, NStr *dflt) {
+  if (!m) return dflt;
+  size_t mask = m->cap - 1;
+  size_t s = (size_t)n_map_hash(key) & mask;
+  for (;;) {
+    if (!m->keys[s]) return dflt;
+    if (n_map_keq(m->keys[s], key)) return m->vals[s] ? m->vals[s] : dflt;
+    s = (s + 1) & mask;
+  }
+}
+static bool n_map_has(NMap *m, NStr *key) { return n_map_get(m, key, NULL) != NULL; }
+static bool n_map_delete(NMap *m, NStr *key) {
+  if (!m) return false;
+  size_t mask = m->cap - 1;
+  size_t s = (size_t)n_map_hash(key) & mask;
+  for (;;) {
+    if (!m->keys[s]) return false;
+    if (n_map_keq(m->keys[s], key)) break;
+    s = (s + 1) & mask;
+  }
+  m->count--;
+  size_t hole = s;
+  size_t i = (s + 1) & mask;
+  while (m->keys[i]) {
+    size_t want = (size_t)n_map_hash(m->keys[i]) & mask;
+    bool move;
+    if (hole < i) move = (want <= hole) || (want > i);
+    else move = (want > i) && (want <= hole);
+    if (move) { m->keys[hole] = m->keys[i]; m->vals[hole] = m->vals[i]; hole = i; }
+    i = (i + 1) & mask;
+  }
+  m->keys[hole] = NULL; m->vals[hole] = NULL;
+  return true;
+}
+static NList *n_map_keys(NMap *m) {
+  NList *out = n_list_new(N_LIST_STR);
+  if (!m) return out;
+  for (size_t i = 0; i < m->cap; i++) if (m->keys[i]) n_list_push_p(out, (void *)m->keys[i]);
+  return out;
+}
+static int64_t n_map_len(NMap *m) { return m ? (int64_t)m->count : 0; }
+static void n_map_set_i64(NMap *m, NStr *key, int64_t v) {
+  char tmp[32];
+  snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+  n_map_set(m, key, n_str_from_cstr(tmp));
+}
+static int64_t n_map_get_i64(NMap *m, NStr *key, int64_t dflt) {
+  NStr *v = n_map_get(m, key, NULL);
+  if (!v) return dflt;
+  return (int64_t)strtoll(n_cstr(v), NULL, 10);
+}
+
 /* ---- math helpers ---- */
 static int64_t n_iabs(int64_t v) { return v < 0 ? -v : v; }
 static int64_t n_imin(int64_t a, int64_t b) { return a < b ? a : b; }

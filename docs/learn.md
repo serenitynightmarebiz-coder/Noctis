@@ -22,7 +22,7 @@ Noctis looks like other languages at first. A few rules are its own, so read thi
 - **Tests live in the same file.** Write `test "name" { ... }` under your code. `noctis test` runs them and skips tests whose code did not change.
 - **Fast by default.** The compiler builds native binaries through C. A newer LLVM path exists for a subset of the language.
 
-Not in 0.1 yet: interfaces with default methods, generics, maps, a JSON tree type, and recoverable error values. The rest of this course uses only what works today.
+Not in 0.1 yet: interfaces with default methods, generics, a JSON tree type, and recoverable error values. The rest of this course uses only what works today.
 
 ## 1. Your first program
 
@@ -303,6 +303,33 @@ main {
 ```
 
 `std.str.replace` replaces plain text, not a regex. Use `std.regex.replace` for patterns.
+
+## 12c. Maps
+
+A map stores values under text keys. `std.map.new()` makes one:
+
+```noctis
+main {
+    let scores = std.map.new()
+    std.map.set(scores, "night", "10")
+    std.map.set_i64(scores, "day", 7)
+    print(std.map.get(scores, "night", "none"))
+    print(std.map.get_i64(scores, "day", 0))
+    print(std.map.get(scores, "missing", "none"))
+    print(std.map.has(scores, "day"), std.map.len(scores))
+    std.map.delete(scores, "day")
+    for k in std.map.keys(scores) {
+        print(k)
+    }
+}
+```
+
+- `std.map.set` and `std.map.set_i64` add a value or replace the old one.
+- `std.map.get` and `std.map.get_i64` return your default when the key is missing.
+- `std.map.has`, `std.map.delete` and `std.map.len` check, remove and count keys.
+- `std.map.keys` returns the keys as a list of text.
+- A map value has type `Map`. You pass it to the `std.map` calls and cannot print it directly.
+- Maps work on the C backend. The LLVM path does not support them yet.
 
 ## 13. Regex
 

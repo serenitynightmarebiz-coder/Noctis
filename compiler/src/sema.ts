@@ -169,6 +169,15 @@ const STD: Record<string, StdSpec> = {
   "std.path.dirname": { params: ["str"], ret: "str", needs: [] },
   "std.path.basename": { params: ["str"], ret: "str", needs: [] },
   "std.path.ext": { params: ["str"], ret: "str", needs: [] },
+  "std.map.new": { params: [], ret: "Map", needs: [] },
+  "std.map.set": { params: ["Map", "str", "str"], ret: "void", needs: [] },
+  "std.map.get": { params: ["Map", "str", "str"], ret: "str", needs: [] },
+  "std.map.has": { params: ["Map", "str"], ret: "bool", needs: [] },
+  "std.map.delete": { params: ["Map", "str"], ret: "bool", needs: [] },
+  "std.map.keys": { params: ["Map"], ret: "[str]", needs: [] },
+  "std.map.len": { params: ["Map"], ret: "i64", needs: [] },
+  "std.map.set_i64": { params: ["Map", "str", "i64"], ret: "void", needs: [] },
+  "std.map.get_i64": { params: ["Map", "str", "i64"], ret: "i64", needs: [] },
   "std.str.split": { params: ["str", "str"], ret: "[str]", needs: [] },
   "std.str.trim": { params: ["str"], ret: "str", needs: [] },
   "std.str.upper": { params: ["str"], ret: "str", needs: [] },
@@ -184,7 +193,7 @@ const STD: Record<string, StdSpec> = {
   "std.mem.live_objects": { params: [], ret: "i64", needs: [] },
 };
 
-const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log", "std.str"]);
+const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log", "std.str", "std.map"]);
 
 const BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input", "alloc", "free", "raw_alloc", "raw_free"];
 
