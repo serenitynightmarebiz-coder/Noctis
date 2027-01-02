@@ -3,7 +3,7 @@
 This list matches the site Roadmap page. An item is in "Working" only when a test or a measured
 run covers it.
 
-## Working in 0.1
+## Working in 0.2
 
 - Compiler in TypeScript: lexer, parser, type checker, C backend, WebAssembly backend.
 - Plain style with inference and strict typed style with `needs`/`fails`, `move` checks, and
@@ -14,9 +14,13 @@ run covers it.
   `operator + (other: T) -> R` and `Vec2 + Vec2`.
 - Properties on structs and classes: `property name: T { get { ... } set(v) { ... } }`,
   read with the `get` accessor and assign with the `set` accessor.
-- Built-ins: `print`, `len`, `str`, `int`, `float`, `assert`, `input`. `std`: `io`, `fs`, `cli`,
-  `env`, `time`, `random`, `math`, `json` (flat object lookup), `regex` (POSIX ERE), `http`, `mem`.
-- Conservative mark-sweep collector with `NOCTIS_GC_STRESS` and `NOCTIS_GC_STATS`.
+- Built-ins: `print`, `len`, `str`, `int`, `float`, `assert`, `input`, `alloc`, `free`,
+  `raw_alloc`, `raw_free`. `std`: `io`, `fs`, `cli`, `env`, `time`, `date`, `path`, `str`, `map`,
+  `log`, `random`, `math`, `json` (flat object lookup), `regex` (POSIX ERE), `http`, `mem`.
+- Memory in three modes: a conservative mark-sweep collector with `NOCTIS_GC_STRESS` and
+  `NOCTIS_GC_STATS` by default; manual `alloc`/`free`/`defer free`/`unchecked` raw buffers; and
+  custom `settings gc` allocators (`default`, `frame`, `pool`, `custom`, `c`) with `frame_limit`
+  and `arena` blocks. LLVM reports E160 for maps and for manual and custom memory.
 - C interop: `extern "C"` calls, `export` functions, C ABI checks, and C linking. Tests call C
   and export to C.
 - CLI: `new` (cli, game, web templates), `check`, `test`, `build`, `run`, `fmt` (minimal),
@@ -35,11 +39,12 @@ run covers it.
 - C++ interop: C++ files can be linked when they expose C ABI symbols, but only C is tested.
   Blood compatibility is not implemented. Blood 0.0.30 was installed in a scratch folder for
   the speed comparison only; no Blood source or library runs on Noctis.
-- Standard library: core functions exist, including flat `std.json` lookup, `std.regex` (pattern
-  compiled per call), `std.http`, and `std.mem`. Not built: maps, a JSON DOM parser, compiled
-  regex handles, dates, SQLite, logging, paths, game helpers.
-- Memory control: managed heap only. Experts have effects and move checks, not raw pointers,
-  arenas, custom collectors, or unchecked blocks.
+- Standard library: core functions exist, including `std.map`, `std.date`, `std.path`, `std.str`,
+  `std.log`, flat `std.json` lookup, `std.regex`, `std.http`, and `std.mem`. Not built: a JSON
+  DOM parser, compiled regex handles, SQLite, game helpers.
+- Memory control: raw buffers are indexed only, with no raw pointers or `&`/`*` types.
+  `settings gc { allocator: c }` needs a linked C file that defines `noctis_alloc` and
+  `noctis_free`. Maps, manual memory, `unchecked` and `arena` work on the C backend only.
 - Formatter: trims trailing whitespace and extra blank lines only. It does not re-indent.
 - REPL: each line runs alone. Variables do not carry over.
 - Fails: failure sets are checked statically, but a fail stops the program. Recoverable error
@@ -51,11 +56,9 @@ run covers it.
 
 ## Not started
 
-- Interfaces with default methods, generic classes and functions.
-- Maps, a JSON DOM parser, a compiled regex handle, HTTP server, dates, SQLite, logging, paths,
-  game basics (Vec2, Vec3, input, audio, window, UI).
-- Managed arenas per frame, scope freeing, custom allocators and collectors, raw pointers and
-  unchecked, per-frame memory limits with tests.
+- Interfaces with default methods, generic classes and functions, recoverable error values.
+- A JSON DOM parser, a compiled regex handle, HTTP server, SQLite, game basics (Vec2, Vec3,
+  input, audio, window, desktop/mobile/web UI).
 - Optional contracts with `requires` and `ensures`, refinement types, opt-in proofs, property
   tests with shrinking, model checking.
 - Effects that let tests swap the file system, clock, and network.

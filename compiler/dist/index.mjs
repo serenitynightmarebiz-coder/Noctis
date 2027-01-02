@@ -869,7 +869,7 @@ function parse(source, file) {
 
 // compiler/src/brand.ts
 var LANGUAGE = "Noctis";
-var VERSION = "0.1.0";
+var VERSION = "0.2.0";
 var EDITION = "2027";
 var FILE_EXT = ".noct";
 var CLI_NAME = "noctis";
@@ -6561,7 +6561,7 @@ function llName(name) {
   return `@"${sym.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 function cstrBytes(s) {
-  const bytes = Buffer.from(s, "utf8");
+  const bytes = new TextEncoder().encode(s);
   let out = "";
   for (const b of bytes) {
     if (b >= 32 && b < 127 && b !== 34 && b !== 92) out += String.fromCharCode(b);
@@ -6723,7 +6723,7 @@ var FnEmitter = class {
   allocVar(name, ty) {
     const llTy = llvmType(ty);
     if (!llTy) {
-      this.fail({ line: 1, col: 1 }, `type \`${ty}\``);
+      this.fail({ line: 1, col: 1, endCol: 2 }, `type \`${ty}\``);
       return null;
     }
     const ptr = `%v_${++this.tmp}`;
@@ -6734,7 +6734,7 @@ var FnEmitter = class {
   }
   internStr(value) {
     let id = this.ctx.strIds.get(value);
-    const len = Buffer.byteLength(value, "utf8");
+    const len = new TextEncoder().encode(value).length;
     if (id === void 0) {
       id = this.ctx.strIds.size;
       this.ctx.strIds.set(value, id);

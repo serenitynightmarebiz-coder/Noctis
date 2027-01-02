@@ -32,7 +32,7 @@ node benchmarks/run.mjs
 `;
 
 const CHECK = `noctis --version
-# Noctis 0.1.0 (edition 2027)
+# Noctis 0.2.0 (edition 2027)
 
 noctis guide
 noctis explain E040
@@ -44,7 +44,7 @@ export function Install() {
       <VStack gap={2}>
         <Heading level={1}>Install</Heading>
         <Text>
-          Noctis 0.1 is a source checkout with a Node command line tool and a C backend. The npm
+          Noctis 0.2 is a source checkout with a Node command line tool and a C backend. The npm
           package is not published yet, so the commands below use the repository. The browser
           playground needs no install.
         </Text>

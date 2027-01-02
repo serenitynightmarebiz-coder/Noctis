@@ -437,7 +437,7 @@ test("explain, guide, version, and json build diagnostics", () => {
   assert.equal(guide.status, 0);
   assert.ok(guide.stdout.length > 2000);
   const ver = cli(["--version"]);
-  assert.match(ver.stdout, /Noctis 0\.1\.0 \(edition 2027\)/);
+  assert.match(ver.stdout, /Noctis 0\.2\.0 \(edition 2027\)/);
   const unknown = cli(["explain", "E999"]);
   assert.equal(unknown.status, 1);
   const dir = tmp();
@@ -459,7 +459,7 @@ test("not-implemented commands exit with a clear message", () => {
   for (const cmd of ["profile", "tune", "debug", "bind", "lsp"]) {
     const r = cli([cmd]);
     assert.equal(r.status, 2);
-    assert.match(r.stderr, /not implemented in 0\.1/);
+    assert.match(r.stderr, /not implemented in 0\.2/);
   }
 });
 
@@ -709,6 +709,142 @@ test("std.map stores, finds, updates and deletes keys", () => {
     const r = cli(["run", p, "--target", "c"], { cwd: dir });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout.trim(), "2 uno -\ntrue true false\n42 7\n999000 749500 502");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("manual memory: alloc, unchecked, defer free and raw_alloc", () => {
+  const dir = tmp();
+  try {
+    const src = `fn sum(buf: raw, n: i64) -> i64 {
+    let total = 0
+    unchecked {
+        for i in 0..n {
+            total += buf[i]
+        }
+    }
+    return total
+}
+main {
+    let b = alloc(4)
+    defer free(b)
+    unchecked {
+        b[0] = 3
+        b[1] = 4
+        b[2] = 5
+        b[3] = 6
+    }
+    print(sum(b, 4))
+    let r = raw_alloc(2)
+    unchecked { r[0] = 10 }
+    let v = 0
+    unchecked { v = r[0] }
+    raw_free(r)
+    print(v)
+}
+`;
+    const r = runProgram(dir, "manual.noct", src, { args: ["--target", "c"] });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "18\n10\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom memory: frame allocator frees raw buffers at function exit", () => {
+  const dir = tmp();
+  try {
+    const src = `settings gc { allocator: frame }
+main {
+    let b = alloc(3)
+    let total = 0
+    unchecked {
+        b[0] = 10
+        b[1] = 20
+        b[2] = 30
+        total = b[0] + b[1] + b[2]
+    }
+    print(total)
+}
+`;
+    const r = runProgram(dir, "frame.noct", src, { args: ["--target", "c"] });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "60\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom memory: pool allocator reuses a fixed pool", () => {
+  const dir = tmp();
+  try {
+    const src = `settings gc { allocator: pool, frame_limit: 4096 }
+main {
+    for r in 0..3 {
+        let b = alloc(4)
+        let s = 0
+        unchecked { b[0] = r; s = b[0] }
+        print(s)
+    }
+}
+`;
+    const r = runProgram(dir, "pool.noct", src, { args: ["--target", "c"] });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "0\n1\n2\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom memory: alloc and free functions are called on every alloc and free", () => {
+  const dir = tmp();
+  try {
+    const src = `settings gc { allocator: custom, alloc: my_alloc, free: my_free }
+
+fn my_alloc(n: i64) -> raw needs Console {
+    print("alloc", n)
+    return raw_alloc(n)
+}
+fn my_free(p: raw) needs Console {
+    print("free")
+    raw_free(p)
+}
+main {
+    let b = alloc(2)
+    defer free(b)
+    unchecked { b[0] = 11; b[1] = 31 }
+    let t = 0
+    unchecked { t = b[0] + b[1] }
+    print(t)
+}
+`;
+    const r = runProgram(dir, "custom.noct", src, { args: ["--target", "c"] });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "alloc 2\n42\nfree\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom memory: an arena block frees its raw buffers at block exit", () => {
+  const dir = tmp();
+  try {
+    const src = `main {
+    let out = 0
+    arena scratch {
+        let b = alloc(2)
+        unchecked { b[0] = 5 }
+        let xs = [1, 2, 3]
+        unchecked { out = b[0] }
+        print(out + xs.len())
+    }
+    print(len([1, 2, 3]))
+}
+`;
+    const r = runProgram(dir, "arena.noct", src, { args: ["--target", "c"] });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "8\n3\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -34,7 +34,7 @@ function llName(name: string): string {
 
 /** Encode text as an LLVM c-string constant body (escaped bytes, trailing NUL). */
 function cstrBytes(s: string): { text: string; len: number } {
-  const bytes = Buffer.from(s, "utf8");
+  const bytes = new TextEncoder().encode(s);
   let out = "";
   for (const b of bytes) {
     if (b >= 0x20 && b < 0x7f && b !== 0x22 && b !== 0x5c) out += String.fromCharCode(b);
@@ -224,7 +224,7 @@ class FnEmitter {
   allocVar(name: string, ty: Ty): { ptr: string; ty: Ty } | null {
     const llTy = llvmType(ty);
     if (!llTy) {
-      this.fail({ line: 1, col: 1 }, `type \`${ty}\``);
+      this.fail({ line: 1, col: 1, endCol: 2 }, `type \`${ty}\``);
       return null;
     }
     const ptr = `%v_${++this.tmp}`;
@@ -236,7 +236,7 @@ class FnEmitter {
 
   internStr(value: string): { g: string; len: number; nstr: string } {
     let id = this.ctx.strIds.get(value);
-    const len = Buffer.byteLength(value, "utf8");
+    const len = new TextEncoder().encode(value).length;
     if (id === undefined) {
       id = this.ctx.strIds.size;
       this.ctx.strIds.set(value, id);

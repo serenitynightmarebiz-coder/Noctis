@@ -64,15 +64,17 @@ const INCLUDES = [
   "Custom binary operators on structs and classes with one operand, and properties with get and set blocks.",
   "Effects with `needs`, failure sets with `fails`, `move` checks, `const` checks, and type inference for plain functions.",
   "A conservative mark-sweep collector for managed values. `NOCTIS_GC_STRESS=1` collects on every allocation and `NOCTIS_GC_STATS=1` reports counts at exit.",
+  "Manual memory with `alloc`, `free`, `defer free`, `raw_alloc` and `unchecked` blocks. Custom memory with `settings gc` allocators (`frame`, `pool`, `custom`, `c`), `frame_limit` and `arena` blocks.",
+  "Standard library calls: `std.map` (hash map), `std.str`, `std.date`, `std.path`, `std.log`, indexed JSON lookup and cached regex patterns.",
   "One command set: `new`, `check`, `test`, `build`, `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, and a line REPL.",
   "Incremental `check` and selective `test` caches in `.noctis/cache.json`. Unchanged files and tests are skipped.",
   "Measured benchmarks against C on the Benchmarks page. Rust is measured only on machines with `rustc`.",
 ];
 
 const MISSING = [
-  "Interfaces with default methods, generics",
-  "Maps, JSON, HTTP client and server, dates, regex, SQLite, logging, paths, audio, window, and UI helpers",
-  "Scope freeing, arenas, custom allocators and collectors, raw pointers, `unchecked`, and per-frame memory limits",
+  "Interfaces with default methods, generics, and recoverable error values",
+  "A JSON tree parser, SQLite, audio, window, and desktop, mobile or web UI helpers",
+  "Raw pointers (`&` and `*` types) and per-frame limit checks in tests",
   "Contracts (`requires`, `ensures`) and opt-in proofs, property tests with shrinking, model checking, refinement types",
   "Debugger with breakpoints, profiler, SIMD types, safe auto-parallel loops, hot reload, Android and iOS targets",
   "Binding generator, Blood compatibility demo, packages from git, generated package sites, VS Code and Zed extensions",
@@ -83,7 +85,7 @@ export function Home() {
     <VStack gap={8}>
       <VStack gap={4}>
         <HStack gap={3} vAlign="center" wrap="wrap">
-          <Badge label="0.1.0" variant="warning" />
+          <Badge label="0.2.0" variant="warning" />
           <Text type="supporting">MIT license, native C backend, WebAssembly playground</Text>
         </HStack>
         <Heading level={1}>Plain code first. Types and memory control when you need them.</Heading>
@@ -119,7 +121,7 @@ export function Home() {
       </VStack>
 
       <VStack gap={3}>
-        <Heading level={2}>What 0.1 includes</Heading>
+        <Heading level={2}>What 0.2 includes</Heading>
         {INCLUDES.map((line) => (
           <Text key={line}>- {line}</Text>
         ))}
@@ -130,7 +132,7 @@ export function Home() {
       </VStack>
 
       <VStack gap={3}>
-        <Heading level={2}>Not in 0.1 yet</Heading>
+        <Heading level={2}>Not in 0.2 yet</Heading>
         <Text>
           These items are on the roadmap. The Roadmap page marks each one as partial or not
           started.

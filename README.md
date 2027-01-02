@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **Noctis is 0.1.0 and still growing. Features change between 0.x releases, and each change comes with a `noctis migrate` path.**
+> **Noctis is 0.2.0 and still growing. Features change between 0.x releases, and each change comes with a `noctis migrate` path.**
 > The default C backend is the stable path. The LLVM path is experimental and covers a subset.
 
 Noctis is a general-purpose programming language. It compiles to native code and WebAssembly. It mixes two styles in one file: short, plain code for beginners, and typed code with effects and checks for experts.
@@ -18,7 +18,7 @@ Noctis is a general-purpose programming language. It compiles to native code and
 - **Fast by default.** The compiler builds native binaries through C (gcc) and has an experimental LLVM path. Measured on our four tasks, it runs at about C speed. On three tasks ported from Blood, the C backend is now faster than Blood 0.0.30.
 - **Plain errors.** Each error has a code, a line, a column, and a fix when one is known. `noctis explain E010` explains any code. `noctis fix` repairs safe mistakes.
 - **Built-in tools.** `check`, `test`, `build`, `run`, `fmt`, `lint`, `fix`, `doc`, `guide`, `migrate`, and a WebAssembly playground. `check` and `test` keep caches and skip work that did not change.
-- **Memory.** A built-in mark-sweep garbage collector runs only at statement points. A stress mode (`NOCTIS_GC_STRESS=1`) and stats (`NOCTIS_GC_STATS=1`) help find lifetime bugs.
+- **Memory, three ways.** A built-in mark-sweep collector handles memory by default. Experts can pick an allocator with `settings gc` (`frame`, `pool`, `custom`, `c`) or manage raw buffers by hand with `alloc`, `free`, `defer free` and `unchecked`. A stress mode (`NOCTIS_GC_STRESS=1`) and stats (`NOCTIS_GC_STATS=1`) help find lifetime bugs.
 - **Plain diagnostics for tools.** Errors print in a fixed format and as JSON with `--json`. `noctis doc` writes a map of a codebase for people and AI agents.
 - **MIT license.** Free to use, change and share.
 
@@ -40,7 +40,7 @@ noctis run main.noct
 noctis test
 ```
 
-Download a release from [Releases](https://github.com/serenitynightmarebiz-coder/Noctis/releases/tag/v0.1.0) (`noctis-0.1.0.tar.gz` or `.zip`), or run `./scripts/install.sh` to install from this checkout. The install script needs Node 20+, npm, gcc, git and tar, and puts `noctis` in `$HOME/.local/bin`.
+Download a release from [Releases](https://github.com/serenitynightmarebiz-coder/Noctis/releases/tag/v0.2.0) (`noctis-0.2.0.tar.gz` or `.zip`), or run `./scripts/install.sh` to install from this checkout. The install script needs Node 20+, npm, gcc, git and tar, and puts `noctis` in `$HOME/.local/bin`.
 
 ```sh
 npm test                       # build the compiler, then run the test suite
@@ -124,14 +124,14 @@ More runnable programs are in [`examples/`](examples/) and in the [tour](docs/to
 | Effects | `Console`, `FileSystem`, `Env`, `Clock`, `Random`, `Network` (checked on `fn`) |
 | Standard library | `std.io`, `std.fs`, `std.cli`, `std.env`, `std.time`, `std.date`, `std.path`, `std.str`, `std.map` (hash map), `std.log`, `std.random`, `std.math`, `std.json` (indexed lookup), `std.regex` (cached POSIX patterns), `std.http`, `std.mem` |
 | C interop | `extern "C"` calls (`examples/ffi.noct`), `export` (`examples/export.noct`), `--link` |
-| Memory | Built-in mark-sweep collector with stress mode and stats |
+| Memory | Built-in mark-sweep collector with stress mode and stats; manual `alloc`/`free`, `defer free`, `unchecked`, `raw_alloc`/`raw_free`; custom `settings gc` allocators `default`, `frame`, `pool`, `custom`, `c` with `frame_limit`; `arena` blocks |
 | Editions | `edition 0.1` and `edition 0.2`, stability tests, warnings that name replacements |
 | Migrate | Reports features; `--to 0.1` or `--to 0.2` rewrites code and warns that the result may differ |
 | CLI | `new`, `check`, `test`, `build`, `run`, `fmt`, `lint`, `fix`, `doc`, `explain`, `guide`, `migrate`, REPL |
 | Caches | Incremental check cache, selective test cache, `run` binary cache under `.noctis/` |
 | Backends | C (gcc, default), experimental LLVM (clang, scalar/text/list subset), WebAssembly (playground subset) |
 
-Not built yet: interfaces with default methods, generics, a JSON tree type, SQLite, game helpers, contracts and proofs, a debugger, profiler, LSP, packages, mobile targets, and an MCP server. See [`docs/limits.md`](docs/limits.md) for the full list.
+Not built yet: interfaces with default methods, generics, recoverable error values, a JSON tree type, SQLite, game helpers, contracts and proofs, a debugger, profiler, LSP, packages, mobile targets, a desktop or web UI toolkit, and an MCP server. See [`docs/limits.md`](docs/limits.md) for the full list.
 
 ## Learn Noctis
 
@@ -236,8 +236,8 @@ scripts/            Compiler build, WASM smoke test, install.sh
 
 ## Limits and rough edges
 
-- 0.1.0 is a working base. The larger design (interfaces, generics, maps, manual memory, contracts, SQLite, game helpers, packages) is planned and not built. See [`docs/limits.md`](docs/limits.md).
-- The LLVM path covers scalars, text and lists only. Other features report E160 and fall back to C.
+- 0.2.0 is a working base. The larger design (interfaces, generics, recoverable error values, contracts, SQLite, game helpers, packages, desktop and mobile apps) is planned and not built. See [`docs/limits.md`](docs/limits.md).
+- The LLVM path covers scalars, text and lists only. Maps, manual memory, `settings gc` allocators, `unchecked` and `arena` blocks are C backend only and report E160 on LLVM.
 - The collector is conservative over the C stack and is used by the C backend.
 - The WebAssembly backend is a separate path with a subset: numbers, bools, text, control flow and calls.
 - The formatter only trims whitespace. The REPL does not keep variables between lines.

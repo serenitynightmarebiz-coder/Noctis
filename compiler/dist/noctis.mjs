@@ -889,7 +889,7 @@ function parse(source, file) {
 
 // compiler/src/brand.ts
 var LANGUAGE = "Noctis";
-var VERSION = "0.1.0";
+var VERSION = "0.2.0";
 var EDITION = "2027";
 var FILE_EXT = ".noct";
 var CLI_NAME = "noctis";
@@ -6581,7 +6581,7 @@ function llName(name) {
   return `@"${sym.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 function cstrBytes(s) {
-  const bytes = Buffer.from(s, "utf8");
+  const bytes = new TextEncoder().encode(s);
   let out = "";
   for (const b of bytes) {
     if (b >= 32 && b < 127 && b !== 34 && b !== 92) out += String.fromCharCode(b);
@@ -6743,7 +6743,7 @@ var FnEmitter = class {
   allocVar(name, ty) {
     const llTy = llvmType(ty);
     if (!llTy) {
-      this.fail({ line: 1, col: 1 }, `type \`${ty}\``);
+      this.fail({ line: 1, col: 1, endCol: 2 }, `type \`${ty}\``);
       return null;
     }
     const ptr = `%v_${++this.tmp}`;
@@ -6754,7 +6754,7 @@ var FnEmitter = class {
   }
   internStr(value) {
     let id = this.ctx.strIds.get(value);
-    const len = Buffer.byteLength(value, "utf8");
+    const len = new TextEncoder().encode(value).length;
     if (id === void 0) {
       id = this.ctx.strIds.size;
       this.ctx.strIds.set(value, id);
@@ -9382,10 +9382,27 @@ collector: it scans the C stack and live objects for pointers, then frees
 objects that nothing points to. Set NOCTIS_GC_STRESS=1 to collect on every
 allocation. Set NOCTIS_GC_STATS=1 to print collection counts at exit.
 
-Not in 0.1 (on the roadmap): scope freeing, custom allocators and
-collectors, arenas, raw pointers, ~unchecked~ blocks, and per-frame memory
-limits. ~&~ and ~*~ in type positions are accepted but behave as plain
-values.
+Manual memory:
+
+    let b = alloc(4)          // raw buffer of 4 slots
+    defer free(b)             // free on block exit
+    unchecked { b[0] = 7 }    // slot access needs unchecked
+    let c = raw_alloc(2)      // raw_alloc(n) uses system memory
+    raw_free(c)
+
+Custom memory (top of file):
+
+    settings gc { allocator: frame, frame_limit: 4096 }
+    // allocators: default, frame, pool, custom, c
+    // custom also needs: alloc: my_alloc, free: my_free
+    // c needs linked C functions noctis_alloc and noctis_free
+
+An arena block frees raw buffers made inside it:
+
+    arena scratch { let b = alloc(2) }
+
+~&~ and ~*~ in type positions are accepted but behave as plain values.
+Manual and custom memory work on the C backend only.
 
 12. C interop
 -------------
@@ -10494,7 +10511,7 @@ var EXPLAIN = {
   E095: { title: "A type cannot cross the C boundary.", body: "Example: `export fn greet(name: str) -> void`.\nFix: use `cstr` in extern and export signatures. A `str` call argument converts to `cstr` automatically." },
   E097: { title: "An operator token is not supported.", body: "Example: `operator << (other: T) -> T`.\nFix: supported operators: + - * / % == != < <= > >=." },
   E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
-  E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
+  E098: { title: "This keyword is not part of Noctis 0.2.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
   E160: { title: "The LLVM backend does not support this feature yet.", body: "Fix: build with the C backend (`--target c`) or use `--emit c`." },
   E170: { title: "This file pins an edition that this compiler does not support.", body: "Example: `edition 0.2`.\nFix: use a compiler that supports that edition, or change the directive to a supported edition." },
   E171: { title: "The `edition` directive has no version number.", body: "Example: `edition 0.1` at the top of the file." },
@@ -10587,7 +10604,7 @@ function printMigrateFeatures(r) {
     process.stdout.write(`Compatibility: ${n} string \`fail\` statement(s). Edition 0.2 warns W010 and names the replacement (a named failure); edition 0.1 accepts them without a warning.
 `);
   } else {
-    process.stdout.write("Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.1.0). No unsupported future feature found.\n");
+    process.stdout.write("Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.2.0). No unsupported future feature found.\n");
   }
 }
 function cmdMigrate(args) {
@@ -10742,7 +10759,7 @@ usage: ${CLI_NAME} <command> [options]
   migrate <file> [--to 0.1|0.2]          report features; rewrite toward an edition, then check and test
   ${CLI_NAME}                             start the REPL
 
-Not in 0.1: debug, profile, tune, bind, lsp, packages from git, Android, iOS.
+Not in 0.2: debug, profile, tune, bind, lsp, packages from git, Android, iOS.
 See docs/roadmap.md and \`${CLI_NAME} guide\`.
 `;
 }
@@ -10806,7 +10823,7 @@ switch (cmd) {
   case "tune":
   case "bind":
   case "lsp":
-    process.stderr.write(`${CLI_NAME}: \`${cmd}\` is not implemented in 0.1. See docs/roadmap.md.
+    process.stderr.write(`${CLI_NAME}: \`${cmd}\` is not implemented in 0.2. See docs/roadmap.md.
 `);
     exitCode = 2;
     break;

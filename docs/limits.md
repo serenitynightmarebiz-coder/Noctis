@@ -1,6 +1,6 @@
-# What Noctis 0.1 does not do yet
+# What Noctis 0.2 does not do yet
 
-Noctis 0.1.0 is a working base. This page states plainly what is missing, so
+Noctis 0.2.0 is a working base. This page states plainly what is missing, so
 you do not have to find out by trying. The full target design covers much
 more; the sections at the end say where each part is meant to land.
 
@@ -9,7 +9,6 @@ more; the sections at the end say where each part is meant to land.
 - No interfaces with default methods, traits or `impl`. The parser reports
   E097/E098 for declarations it does not support.
 - No generics. `[T]` lists work for the built-in element types only.
-- No maps. Only lists are built in.
 - No namespaces.
 - Enums can be declared and are type checked, but you cannot create an enum
   value yet.
@@ -22,11 +21,18 @@ more; the sections at the end say where each part is meant to land.
 
 ## Memory
 
-- One managed mode: a mark-sweep collector with a conservative scan of the C
-  stack plus exact roots for local values. The design's custom and manual
-  modes are future work.
-- No manual free, raw pointers or buffers, `unchecked` blocks, `defer`, arenas,
-  per-frame memory limits, pools, or custom allocators.
+- Built-in mode: a mark-sweep collector with a conservative scan of the C
+  stack plus exact roots for local values.
+- Manual mode exists on the C backend: `alloc`/`raw_alloc` give a `raw` buffer,
+  `buf[i]` needs `unchecked { ... }`, `defer free(buf)` frees on block exit, and
+  `free`/`raw_free` free now. `defer` supports only `defer free(name)`.
+- Custom mode exists on the C backend: `settings gc { allocator: ... }` with
+  `default`, `frame` (with `frame_limit`), `pool`, `custom` (`alloc:`/`free:`
+  functions) and `c` (linked `noctis_alloc`/`noctis_free`), plus `arena name { }`
+  blocks. `allocator: c` needs a linked C file that defines those two symbols.
+- No raw pointers or `&`/`*` types; a raw buffer is indexed only.
+- Maps, manual memory, custom allocators, `unchecked` and `arena` blocks give
+  E160 on the LLVM backend. They work on the C backend only.
 - `NOCTIS_GC_STRESS=1` and `NOCTIS_GC_STATS=1` exist for testing and counting.
 - The C backend builds with gcc `-O2` by default; `--opt 0-3` overrides it. The
   LLVM path builds with clang `-O3` by default.
@@ -157,23 +163,18 @@ and `std.log` and `std.map` calls work on the C backend only; the LLVM path give
   with a non-literal message cannot be lowered and is listed with its line. `migrate` writes
   `FILE.bak`, runs `check` and `test`, marks unsure spots in the code, and always warns that
   the result may not be trusted as it is.
-- Interfaces with default methods, error values, generics, maps, a JSON DOM parser,
-  compiled regex handles, dates and the rest of the 0.2 feature list are not implemented yet.
+- Interfaces with default methods, error values, generics, a JSON DOM parser and
+  compiled regex handles are not implemented yet.
 
 ## Where this goes next
 
 These are targets, not promises. A feature lands when it works and a real
 program runs it.
 
-- **0.2:** Noctis's own typed IR frontend that lowers through LLVM to machine
-  code for more of the language (structs, std calls, `float`/`int` parsing), with the C
-  backend kept as fallback. Edition pinning with stability
-  tests, bidirectional `noctis migrate`, wider compatibility, and as many
-  builtin features as fit in an experimental release.
-- **Later:** manual memory and `defer`/`unchecked`, custom collectors and
-  arenas, maps, generics, interfaces with default methods, error values, the
-  full standard library, structured concurrency, packages, debugger, profiler,
-  LSP, MCP server, Blood compatibility, Windows/macOS, mobile targets, games.
+- **0.3:** interfaces with default methods, generics and recoverable error
+  values; desktop, mobile and web UI toolkit; Blood compatibility; packages;
+  structured concurrency; debugger and profiler.
+- **Later:** contracts and proofs, LSP and MCP server, Windows and macOS, games.
 
 The full target design is the project's design document. The implemented rules
 are in [spec.md](spec.md); every working feature is in [tour.md](tour.md).

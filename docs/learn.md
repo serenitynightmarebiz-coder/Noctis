@@ -16,13 +16,13 @@ Noctis looks like other languages at first. A few rules are its own, so read thi
 - **Braces, no semicolons.** Blocks sit inside `{ }`. A statement ends at the end of the line. Indentation is for people.
 - **Types are optional.** `let n = 7` works out the type. `let n: i64 = 7` fixes it. You can start plain and add types later.
 - **Effects are listed, not guessed.** `Console`, `FileSystem`, `Env`, `Clock`, `Random`, `Network` are powers. A strict function that prints must say `needs Console`. The compiler checks this, so a test can see what a function touches.
-- **Memory is handled for you.** Values live on a managed heap with a built-in collector that runs only between statements. You do not free memory by hand.
+- **Memory is handled for you, unless you want control.** Values live on a managed heap with a built-in collector that runs only between statements. You do not free memory by hand. When you want to, `alloc`, `free`, `unchecked` and `settings gc` give you manual and custom memory.
 - **Errors point to the fix.** Each error has a code such as `E001`, a line and a column. Many add a `help:` line. `noctis explain E001` explains the code, and `noctis fix` repairs simple mistakes for you.
 - **Editions keep old code working.** A file can pin `edition 0.1` or `edition 0.2`. `noctis migrate` reports the features a file uses and rewrites code for another edition, and it warns that a rewrite can change behavior.
 - **Tests live in the same file.** Write `test "name" { ... }` under your code. `noctis test` runs them and skips tests whose code did not change.
 - **Fast by default.** The compiler builds native binaries through C. A newer LLVM path exists for a subset of the language.
 
-Not in 0.1 yet: interfaces with default methods, generics, a JSON tree type, and recoverable error values. The rest of this course uses only what works today.
+Not built yet: interfaces with default methods, generics, a JSON tree type, and recoverable error values. The rest of this course uses only what works today.
 
 ## 1. Your first program
 
@@ -330,6 +330,106 @@ main {
 - `std.map.keys` returns the keys as a list of text.
 - A map value has type `Map`. You pass it to the `std.map` calls and cannot print it directly.
 - Maps work on the C backend. The LLVM path does not support them yet.
+
+## 12d. Manual memory
+
+By default Noctis frees memory for you. When you want control, allocate a raw buffer with `alloc` and free it yourself:
+
+```noctis
+fn sum(buf: raw, n: i64) -> i64 {
+    let total = 0
+    unchecked {
+        for i in 0..n {
+            total += buf[i]
+        }
+    }
+    return total
+}
+
+main {
+    let b = alloc(4)
+    defer free(b)
+    unchecked {
+        b[0] = 3
+        b[1] = 4
+        b[2] = 5
+        b[3] = 6
+    }
+    print(sum(b, 4))
+}
+```
+
+- `alloc(n)` makes a raw buffer of `n` 64-bit slots. Its type is `raw`.
+- `buf[i]` reads or writes a slot. It needs an `unchecked { ... }` block because the compiler cannot check the bounds.
+- `defer free(b)` frees the buffer when the block exits, on every return path.
+- `free(b)` frees it at that point. Using `b` after that is an error.
+- `raw_alloc(n)` and `raw_free(b)` use system memory directly, so a custom allocator never sees them.
+
+## 12e. Custom memory
+
+A `settings gc` block at the top of a file chooses how `alloc` gets its memory:
+
+```noctis
+settings gc { allocator: frame }
+main {
+    let b = alloc(3)
+    let total = 0
+    unchecked {
+        b[0] = 10
+        b[1] = 20
+        b[2] = 30
+        total = b[0] + b[1] + b[2]
+    }
+    print(total)
+}
+```
+
+The allocators are:
+
+- `default`: system memory, freed by `free`.
+- `frame`: one arena per function call. Buffers are freed when the function exits, and a function may not return a raw buffer. Add `frame_limit: 4096` to cap the bytes used.
+- `pool`: a fixed pool of `frame_limit` bytes, reused across allocations.
+- `custom`: calls your own functions. Name them with `alloc: my_alloc, free: my_free`. Use `raw_alloc` and `raw_free` inside them to get real memory.
+- `c`: calls C functions named `noctis_alloc` and `noctis_free` from a linked C file.
+
+```noctis
+settings gc { allocator: custom, alloc: my_alloc, free: my_free }
+
+fn my_alloc(n: i64) -> raw needs Console {
+    print("alloc", n)
+    return raw_alloc(n)
+}
+fn my_free(p: raw) needs Console {
+    print("free")
+    raw_free(p)
+}
+
+main {
+    let b = alloc(2)
+    defer free(b)
+    unchecked { b[0] = 11; b[1] = 31 }
+    let t = 0
+    unchecked { t = b[0] + b[1] }
+    print(t)
+}
+```
+
+An `arena name { ... }` block frees raw buffers made inside it when the block ends:
+
+```noctis
+main {
+    let out = 0
+    arena scratch {
+        let b = alloc(2)
+        let v = 0
+        unchecked { b[0] = 5; v = b[0] }
+        out = v + len([1, 2, 3])
+    }
+    print(out)
+}
+```
+
+Manual memory and custom allocators work on the C backend. The LLVM path reports E160 for them.
 
 ## 13. Regex
 

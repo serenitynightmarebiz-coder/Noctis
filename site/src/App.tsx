@@ -65,7 +65,7 @@ export function App() {
       contentPadding={4}
       topNav={
         <TopNav
-          heading={<TopNavHeading heading={LANGUAGE} headingHref="/" subheading="0.1" />}
+          heading={<TopNavHeading heading={LANGUAGE} headingHref="/" subheading="0.2" />}
         >
           {NAV.map((n) => (
             <TopNavItem

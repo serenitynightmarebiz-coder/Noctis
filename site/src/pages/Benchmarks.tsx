@@ -97,7 +97,7 @@ export function Benchmarks() {
         <Text>- Rust: {data.method.rust}.</Text>
         <Text type="supporting">{data.method.timing}</Text>
         <Text>
-          Noctis 0.1 does not write machine code directly. It writes C, and gcc compiles that C.
+          Noctis 0.2 does not write machine code directly. It writes C, and gcc compiles that C.
           Both the Noctis row and the C row use gcc -O2, so the comparison measures the generated
           C plus the small runtime, not a separate code generator.
         </Text>

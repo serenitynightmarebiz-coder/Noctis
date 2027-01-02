@@ -968,7 +968,7 @@ const EXPLAIN: Record<string, { title: string; body: string }> = {
   E095: { title: "A type cannot cross the C boundary.", body: "Example: `export fn greet(name: str) -> void`.\nFix: use `cstr` in extern and export signatures. A `str` call argument converts to `cstr` automatically." },
   E097: { title: "An operator token is not supported.", body: "Example: `operator << (other: T) -> T`.\nFix: supported operators: + - * / % == != < <= > >=." },
   E150: { title: "An operator or property has the wrong shape.", body: "Example: `operator + (a: i64, b: i64)`, or `a.label = 5` when the property has no set block.\nFix: a binary operator needs exactly one typed operand; reading a property needs a get block and assigning it needs a set block." },
-  E098: { title: "This keyword is not part of Noctis 0.1.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
+  E098: { title: "This keyword is not part of Noctis 0.2.", body: "Example: `interface`, `trait`, `impl`, or `namespace`.\nFix: use a struct, class, or top level function. These keywords are on the roadmap." },
   E160: { title: "The LLVM backend does not support this feature yet.", body: "Fix: build with the C backend (`--target c`) or use `--emit c`." },
   E170: { title: "This file pins an edition that this compiler does not support.", body: "Example: `edition 0.2`.\nFix: use a compiler that supports that edition, or change the directive to a supported edition." },
   E171: { title: "The `edition` directive has no version number.", body: "Example: `edition 0.1` at the top of the file." },
@@ -1048,7 +1048,7 @@ function printMigrateFeatures(r: MigrateReport): void {
   if (n > 0) {
     process.stdout.write(`Compatibility: ${n} string \`fail\` statement(s). Edition 0.2 warns W010 and names the replacement (a named failure); edition 0.1 accepts them without a warning.\n`);
   } else {
-    process.stdout.write("Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.1.0). No unsupported future feature found.\n");
+    process.stdout.write("Compatibility: every feature used is available in editions 0.1 and 0.2 (Noctis 0.2.0). No unsupported future feature found.\n");
   }
 }
 
@@ -1169,7 +1169,7 @@ usage: ${CLI_NAME} <command> [options]
   migrate <file> [--to 0.1|0.2]          report features; rewrite toward an edition, then check and test
   ${CLI_NAME}                             start the REPL
 
-Not in 0.1: debug, profile, tune, bind, lsp, packages from git, Android, iOS.
+Not in 0.2: debug, profile, tune, bind, lsp, packages from git, Android, iOS.
 See docs/roadmap.md and \`${CLI_NAME} guide\`.
 `;
 }
@@ -1236,7 +1236,7 @@ switch (cmd) {
   case "tune":
   case "bind":
   case "lsp":
-    process.stderr.write(`${CLI_NAME}: \`${cmd}\` is not implemented in 0.1. See docs/roadmap.md.\n`);
+    process.stderr.write(`${CLI_NAME}: \`${cmd}\` is not implemented in 0.2. See docs/roadmap.md.\n`);
     exitCode = 2;
     break;
   default:

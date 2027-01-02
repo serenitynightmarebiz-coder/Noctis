@@ -227,10 +227,27 @@ collector: it scans the C stack and live objects for pointers, then frees
 objects that nothing points to. Set NOCTIS_GC_STRESS=1 to collect on every
 allocation. Set NOCTIS_GC_STATS=1 to print collection counts at exit.
 
-Not in 0.1 (on the roadmap): scope freeing, custom allocators and
-collectors, arenas, raw pointers, ~unchecked~ blocks, and per-frame memory
-limits. ~&~ and ~*~ in type positions are accepted but behave as plain
-values.
+Manual memory:
+
+    let b = alloc(4)          // raw buffer of 4 slots
+    defer free(b)             // free on block exit
+    unchecked { b[0] = 7 }    // slot access needs unchecked
+    let c = raw_alloc(2)      // raw_alloc(n) uses system memory
+    raw_free(c)
+
+Custom memory (top of file):
+
+    settings gc { allocator: frame, frame_limit: 4096 }
+    // allocators: default, frame, pool, custom, c
+    // custom also needs: alloc: my_alloc, free: my_free
+    // c needs linked C functions noctis_alloc and noctis_free
+
+An arena block frees raw buffers made inside it:
+
+    arena scratch { let b = alloc(2) }
+
+~&~ and ~*~ in type positions are accepted but behave as plain values.
+Manual and custom memory work on the C backend only.
 
 12. C interop
 -------------

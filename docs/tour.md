@@ -424,10 +424,10 @@ Build and run: `noctis run call_c.noct --link helper.c` prints `42`.
 - `.c` files link with gcc; `.cpp`/`.cc` with g++. Only C linking is covered
   by tests. See `examples/ffi.noct` and `examples/export.noct`.
 
-## 15. Memory and the garbage collector
+## 15. Memory: managed, custom and manual
 
-Strings, lists and class objects live on a managed heap. The 0.1.0 collector
-is a mark-sweep collector with exact roots for local values and a stack scan.
+Strings, lists and class objects live on a managed heap. The collector is a
+mark-sweep collector with exact roots for local values and a stack scan.
 Local lists that never escape are freed as soon as their scope ends.
 
 - `NOCTIS_GC_STRESS=1` collects on every allocation. Use it to test a program
@@ -436,7 +436,22 @@ Local lists that never escape are freed as soon as their scope ends.
 - Default builds use gcc `-O0`. Use `--opt 2` for release builds and
   benchmarks. The benchmark suite runs `--opt 2`.
 
-There is no manual free, arena, raw pointer or `unchecked` block in 0.1.
+Experts have two more ways to control memory:
+
+- **Manual:** `let b = alloc(4)` makes a raw buffer of 64-bit slots (type
+  `raw`). Read and write slots with `b[i]` inside `unchecked { ... }`.
+  `defer free(b)` frees on every exit from the block; `free(b)` frees now.
+  `raw_alloc(n)` and `raw_free(b)` use system memory directly.
+- **Custom:** `settings gc { allocator: frame | pool | custom | c,
+  frame_limit: 4096, alloc: my_alloc, free: my_free }` picks the allocator
+  for `alloc`. `frame` frees at function exit, `pool` reuses a fixed pool,
+  `custom` calls your own functions, and `c` calls linked functions named
+  `noctis_alloc` and `noctis_free`. An `arena name { ... }` block frees raw
+  buffers at block exit.
+
+Both work on the C backend. The LLVM path reports E160 for `raw`,
+`unchecked`, `defer` and the custom allocators. See
+[learn.md](learn.md) chapters 12d and 12e.
 
 ## 16. WebAssembly
 

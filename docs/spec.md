@@ -68,8 +68,22 @@ the allocation table, marks reachable objects, and frees the rest. It does not k
 `NOCTIS_GC_STRESS=1` collects on every allocation; `NOCTIS_GC_STATS=1` prints allocation counts.
 
 Programs build at gcc `-O0` by default because the conservative stack scan is only verified at
-`-O0` and in the sieve benchmark at `--opt 2`. There are no manual free, arenas, raw pointers,
-unchecked blocks, or per-frame limits in 0.1.
+`-O0` and in the sieve benchmark at `--opt 2`.
+
+Noctis has three memory modes:
+
+- **Built-in (default):** the managed heap above.
+- **Manual:** `alloc(n)` and `raw_alloc(n)` return a `raw` buffer of `n` 64-bit slots;
+  `b[i]` reads or writes a slot inside `unchecked { ... }`; `defer free(b)` frees on exit from
+  the block; `free(b)` and `raw_free(b)` free now. `defer` supports only `defer free(name)`.
+  Using a variable after `free` is E120.
+- **Custom:** one `settings gc { allocator: default | frame | pool | custom | c,
+  frame_limit: N, alloc: name, free: name }` block chooses where `alloc` gets memory.
+  `frame` frees buffers at function exit and an `arena name { ... }` block frees raw buffers
+  at block exit. `pool` reuses a pool of `frame_limit` bytes. `custom` needs functions
+  `(i64) -> raw` and `(raw) -> void`. `c` needs linked `noctis_alloc` and `noctis_free`.
+
+Manual and custom memory are lowered by the C backend only; the LLVM path reports E160.
 
 ## C ABI
 

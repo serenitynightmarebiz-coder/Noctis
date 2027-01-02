@@ -253,8 +253,9 @@ export const DOC_PAGES: DocPage[] = [
         </Text>
         <CodeBlock code={LISTS} language="c" title="lists.noct" hasLineNumbers />
         <Text type="supporting">
-          Not in 0.1: interfaces with default methods, generics, interfaces, and maps. The parser
-          reports a clear error for these.
+          Not in 0.2: interfaces with default methods, generics, and recoverable error values. The
+          parser reports a clear error for these. Maps are in: use `std.map.new()` and the other
+          `std.map` calls.
         </Text>
       </VStack>
     ),
@@ -306,9 +307,12 @@ export const DOC_PAGES: DocPage[] = [
           title="collector switches"
         />
         <Text>
-          Limits in 0.1: no scope freeing, no arenas, no custom collectors, no raw pointers or{" "}
-          <Text type="code" display="inline">unchecked</Text> blocks, and no per-frame memory
-          limits. The collector runs with gcc <Text type="code" display="inline">-O0</Text> by
+          Experts can also take control. Manual memory uses <Text type="code" display="inline">alloc</Text>,{" "}
+          <Text type="code" display="inline">free</Text>,{" "}
+          <Text type="code" display="inline">defer free(b)</Text> and{" "}
+          <Text type="code" display="inline">unchecked</Text> blocks. Custom memory uses{" "}
+          <Text type="code" display="inline">settings gc</Text> allocators (`default`, `frame`, `pool`,
+          `custom`, `c`), `frame_limit`, and `arena` blocks. There are no raw pointer types. The collector runs with gcc <Text type="code" display="inline">-O0</Text> by
           default for this reason. <Text type="code" display="inline">--opt 2</Text> is available
           for benchmarks and for code that allocates little.
         </Text>
@@ -355,8 +359,9 @@ export const DOC_PAGES: DocPage[] = [
           with a message.
         </Text>
         <Text type="supporting">
-          Not in 0.1: maps, JSON, HTTP, dates, regex, SQLite, logging, paths, and game helpers
-          beyond what you write yourself. See the Roadmap page.
+          Includes `std.map`, `std.str`, `std.date`, `std.path`, `std.log`, indexed JSON lookup and
+          cached regex patterns. Not in 0.2: a JSON tree parser, SQLite, and game helpers beyond
+          what you write yourself. See the Roadmap page.
         </Text>
       </VStack>
     ),
