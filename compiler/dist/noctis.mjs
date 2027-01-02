@@ -945,13 +945,21 @@ var STD = {
   "std.path.dirname": { params: ["str"], ret: "str", needs: [] },
   "std.path.basename": { params: ["str"], ret: "str", needs: [] },
   "std.path.ext": { params: ["str"], ret: "str", needs: [] },
+  "std.str.split": { params: ["str", "str"], ret: "[str]", needs: [] },
+  "std.str.trim": { params: ["str"], ret: "str", needs: [] },
+  "std.str.upper": { params: ["str"], ret: "str", needs: [] },
+  "std.str.lower": { params: ["str"], ret: "str", needs: [] },
+  "std.str.contains": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.str.starts_with": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.str.ends_with": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.str.replace": { params: ["str", "str", "str"], ret: "str", needs: [] },
   "std.log.info": { params: ["str"], ret: "void", needs: ["Console"] },
   "std.log.warn": { params: ["str"], ret: "void", needs: ["Console"] },
   "std.log.error": { params: ["str"], ret: "void", needs: ["Console"] },
   "std.mem.live_bytes": { params: [], ret: "i64", needs: [] },
   "std.mem.live_objects": { params: [], ret: "i64", needs: [] }
 };
-var NAMESPACES = /* @__PURE__ */ new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log"]);
+var NAMESPACES = /* @__PURE__ */ new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log", "std.str"]);
 var BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input", "alloc", "free", "raw_alloc", "raw_free"];
 function lev(a, b) {
   const dp = [];
@@ -3154,6 +3162,76 @@ static NStr *n_path_ext(NStr *p) {
   return n_str_new(s + dot, (int64_t)(n - dot));
 }
 
+/* ---- text helpers ---- */
+static NList *n_str_split(NStr *text, NStr *sep) {
+  NList *out = n_list_new(N_LIST_STR);
+  const char *s = n_cstr(text);
+  size_t n = text ? (size_t)text->len : 0;
+  const char *d = n_cstr(sep);
+  size_t dl = sep ? (size_t)sep->len : 0;
+  if (dl == 0) { n_list_push_p(out, (void *)n_str_new(s, (int64_t)n)); return out; }
+  size_t start = 0;
+  while (start <= n) {
+    const char *hit = strstr(s + start, d);
+    if (!hit) break;
+    size_t at = (size_t)(hit - s);
+    n_list_push_p(out, (void *)n_str_new(s + start, (int64_t)(at - start)));
+    start = at + dl;
+  }
+  n_list_push_p(out, (void *)n_str_new(s + start, (int64_t)(n - start)));
+  return out;
+}
+static NStr *n_str_trim(NStr *text) {
+  const char *s = n_cstr(text);
+  size_t a = 0, b = text ? (size_t)text->len : 0;
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
+  return n_str_new(s + a, (int64_t)(b - a));
+}
+static NStr *n_str_case(NStr *text, bool up) {
+  size_t n = text ? (size_t)text->len : 0;
+  NStrBuf out; n_sb_init(&out);
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)n_cstr(text)[i];
+    n_sb_putc(&out, (char)(up ? toupper(c) : tolower(c)));
+  }
+  return n_sb_finish(&out);
+}
+static NStr *n_str_upper(NStr *text) { return n_str_case(text, true); }
+static NStr *n_str_lower(NStr *text) { return n_str_case(text, false); }
+static bool n_str_contains(NStr *text, NStr *sub) {
+  return strstr(n_cstr(text), n_cstr(sub)) != NULL;
+}
+static bool n_str_starts_with(NStr *text, NStr *pre) {
+  size_t n = text ? (size_t)text->len : 0, k = pre ? (size_t)pre->len : 0;
+  return n >= k && memcmp(n_cstr(text), n_cstr(pre), k) == 0;
+}
+static bool n_str_ends_with(NStr *text, NStr *suf) {
+  size_t n = text ? (size_t)text->len : 0, k = suf ? (size_t)suf->len : 0;
+  return n >= k && memcmp(n_cstr(text) + (n - k), n_cstr(suf), k) == 0;
+}
+static NStr *n_str_replace(NStr *text, NStr *from, NStr *to) {
+  const char *s = n_cstr(text);
+  size_t n = text ? (size_t)text->len : 0;
+  const char *f = n_cstr(from);
+  size_t fl = from ? (size_t)from->len : 0;
+  const char *t = n_cstr(to);
+  size_t tl = to ? (size_t)to->len : 0;
+  NStrBuf out; n_sb_init(&out);
+  if (fl == 0) { n_sb_putn(&out, s, n); return n_sb_finish(&out); }
+  size_t pos = 0;
+  while (pos < n) {
+    const char *hit = strstr(s + pos, f);
+    if (!hit) break;
+    size_t at = (size_t)(hit - s);
+    n_sb_putn(&out, s + pos, at - pos);
+    n_sb_putn(&out, t, tl);
+    pos = at + fl;
+  }
+  n_sb_putn(&out, s + pos, n - pos);
+  return n_sb_finish(&out);
+}
+
 /* ---- logging (stderr) ---- */
 static void n_log_line(const char *level, NStr *msg) {
   time_t secs = time(NULL);
@@ -5251,6 +5329,22 @@ var CGen = class {
         return `n_path_basename(${this.coerce(args[0], "str")})`;
       case "std.path.ext":
         return `n_path_ext(${this.coerce(args[0], "str")})`;
+      case "std.str.split":
+        return `n_str_split(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.str.trim":
+        return `n_str_trim(${this.coerce(args[0], "str")})`;
+      case "std.str.upper":
+        return `n_str_upper(${this.coerce(args[0], "str")})`;
+      case "std.str.lower":
+        return `n_str_lower(${this.coerce(args[0], "str")})`;
+      case "std.str.contains":
+        return `n_str_contains(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.str.starts_with":
+        return `n_str_starts_with(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.str.ends_with":
+        return `n_str_ends_with(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")})`;
+      case "std.str.replace":
+        return `n_str_replace(${this.coerce(args[0], "str")}, ${this.coerce(args[1], "str")}, ${this.coerce(args[2], "str")})`;
       case "std.log.info":
         return `n_log_info(${this.coerce(args[0], "str")})`;
       case "std.log.warn":
@@ -9129,6 +9223,10 @@ Built in:
     std.date.format(ms, "YYYY-MM-DD HH:mm:SS") -> str
     std.date.parse("2027-01-02 06:50:00") -> i64
     std.path.join(a, b), dirname(p), basename(p), ext(p) -> str
+    std.str.split(text, sep) -> [str]
+    std.str.trim, upper, lower -> str
+    std.str.contains(text, sub), starts_with, ends_with -> bool
+    std.str.replace(text, from, to) -> str
     std.log.info(text), std.log.warn(text), std.log.error(text)
     std.random.next() -> i64
     std.math.sqrt, floor, ceil, sin, cos, pow, abs, min, max
