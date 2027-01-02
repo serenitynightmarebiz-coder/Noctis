@@ -2735,7 +2735,85 @@ static NStr *n_from_f64(double v) {
 }
 static NStr *n_from_bool(bool v) { return n_str_lit(v ? "true" : "false"); }
 static int64_t n_parse_i64(NStr *s) { return strtoll(s ? s->data : "", NULL, 10); }
-static double n_parse_f64(NStr *s) { return strtod(s ? s->data : "", NULL); }
+
+/* Fast decimal to double. The common case (short mantissa, small decimal exponent)
+   is converted exactly with one multiply or one divide by a power of ten, which is
+   the Clinger path: the mantissa fits a double exactly, the power of ten is exact,
+   and the single operation is correctly rounded. Anything outside that window
+   (long mantissas, huge exponents, inf/nan, invalid text) goes to strtod, which
+   keeps the old behaviour bit for bit. */
+static const double n_pow10[23] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+static bool n_f64_fast(const char *s, const char *end, double *out) {
+  const char *p = s;
+  bool neg = false;
+  if (p < end && (*p == '-' || *p == '+')) { neg = (*p == '-'); p++; }
+  if (p >= end || *p < '0' || *p > '9') return false;
+  uint64_t mant = 0;
+  int exp10 = 0;
+  int sig = 0;
+  bool full = false;
+  while (p < end && *p >= '0' && *p <= '9') {
+    if (!full) {
+      if (mant > (UINT64_MAX - 9) / 10) { full = true; }
+      else { mant = mant * 10 + (uint64_t)(*p - '0'); if (mant != 0) sig++; }
+    }
+    p++;
+  }
+  if (p < end && *p == '.') {
+    p++;
+    if (p >= end || *p < '0' || *p > '9') return false;
+    while (p < end && *p >= '0' && *p <= '9') {
+      if (!full) {
+        if (mant > (UINT64_MAX - 9) / 10) { full = true; }
+        else { mant = mant * 10 + (uint64_t)(*p - '0'); exp10--; if (mant != 0) sig++; }
+      }
+      p++;
+    }
+  }
+  if (p < end && (*p == 'e' || *p == 'E')) {
+    p++;
+    bool eneg = false;
+    if (p < end && (*p == '-' || *p == '+')) { eneg = (*p == '-'); p++; }
+    if (p >= end || *p < '0' || *p > '9') return false;
+    int e = 0;
+    while (p < end && *p >= '0' && *p <= '9') { if (e < 100000) e = e * 10 + (*p - '0'); p++; }
+    exp10 += eneg ? -e : e;
+  }
+  if (p != end) return false;
+  if (full || sig > 17) return false;
+  if (mant == 0) { *out = neg ? -0.0 : 0.0; return true; }
+  if (mant > ((uint64_t)1 << 53)) return false;
+  double v;
+  if (exp10 >= 0 && exp10 <= 22) v = (double)mant * n_pow10[exp10];
+  else if (exp10 < 0 && exp10 >= -22) v = (double)mant / n_pow10[-exp10];
+  else return false;
+  *out = neg ? -v : v;
+  return true;
+}
+static double n_f64_slice(const char *s, const char *end) {
+  double v;
+  if (n_f64_fast(s, end, &v)) return v;
+  ptrdiff_t n = end - s;
+  if (n < 0) return 0.0;
+  char small[64];
+  if (n < (ptrdiff_t)sizeof small) {
+    memcpy(small, s, (size_t)n);
+    small[n] = 0;
+    return strtod(small, NULL);
+  }
+  char *tmp = (char *)malloc((size_t)n + 1);
+  if (!tmp) return 0.0;
+  memcpy(tmp, s, (size_t)n);
+  tmp[n] = 0;
+  v = strtod(tmp, NULL);
+  free(tmp);
+  return v;
+}
+static double n_parse_f64(NStr *s) {
+  if (!s || s->len == 0) return 0.0;
+  return n_f64_slice(s->data, s->data + s->len);
+}
 static void n_fail_str(NStr *s) { n_fail(s ? s->data : "(no message)"); }
 static inline int64_t n_div_i64(int64_t a, int64_t b) {
   if (b == 0) n_fail("division by zero");
@@ -3085,32 +3163,104 @@ static NStr *n_json_decode_string(const char *p, const char *end) {
   }
   return n_sb_finish(&b);
 }
-static bool n_json_key_eq(const char *ks, const char *ke, NStr *key) {
-  NStr *dec = n_json_decode_string(ks, ke);
-  bool eq = dec->len == (key ? key->len : 0) && (dec->len == 0 || memcmp(dec->data, key->data, (size_t)dec->len) == 0);
+/* One-pass cache of the top-level object: key and value slices, plus a hash index.
+   The text string stays rooted while it is cached, so the slices never dangle. */
+typedef struct { const char *ks, *ke; const char *vs, *ve; } NJsonMem;
+static NJsonMem *n_jmem = NULL;
+static int n_jmem_n = 0, n_jmem_cap = 0;
+static int *n_jslots = NULL;
+static int n_jslot_cap = 0;
+static NStr *n_jtext = NULL;
+static NRoot n_jroot;
+static bool n_jrooted = false;
+
+static uint64_t n_jhash(const char *p, size_t n) {
+  uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < n; i++) { h ^= (unsigned char)p[i]; h *= 1099511628211ULL; }
+  return h;
+}
+static bool n_jmem_eq(const NJsonMem *m, NStr *key) {
+  const char *k = key ? key->data : "";
+  size_t kl = key ? (size_t)key->len : 0;
+  size_t rl = (size_t)(m->ke - m->ks);
+  if (rl == kl + 2 && (kl == 0 || memcmp(m->ks + 1, k, kl) == 0)) {
+    bool esc = false;
+    for (const char *q = m->ks + 1; q < m->ke - 1; q++) if (*q == '\\') { esc = true; break; }
+    if (!esc) return true;
+  }
+  NStr *dec = n_json_decode_string(m->ks, m->ke);
+  bool eq = dec->len == (int64_t)kl && (kl == 0 || memcmp(dec->data, k, kl) == 0);
   n_gc_free(dec);
   return eq;
 }
-static const char *n_json_member(NStr *text, NStr *key, const char **endOut) {
-  const char *p = n_json_ws(text ? text->data : "");
-  const char *end = (text ? text->data + text->len : p);
-  if (*p != '{') return NULL;
+static void n_json_cache_build(NStr *text) {
+  const char *base = text ? text->data : "";
+  int64_t len = text ? text->len : 0;
+  if (!n_jrooted) {
+    n_jroot.prev = n_roots;
+    n_jroot.slot = (void **)&n_jtext;
+    n_roots = &n_jroot;
+    n_jrooted = true;
+  }
+  n_jtext = text;
+  n_jmem_n = 0;
+  const char *p = n_json_ws(base);
+  const char *end = base + len;
+  if (*p != '{') { if (n_jslot_cap > 0) memset(n_jslots, 0, (size_t)n_jslot_cap * sizeof(int)); return; }
   p = n_json_ws(p + 1);
-  if (*p == '}') return NULL;
+  if (*p == '}') { if (n_jslot_cap > 0) memset(n_jslots, 0, (size_t)n_jslot_cap * sizeof(int)); return; }
   while (p < end) {
     p = n_json_ws(p);
-    if (*p != '"') return NULL;
+    if (*p != '"') break;
     const char *ks = p, *ke = n_json_skip_value(p);
     p = n_json_ws(ke);
-    if (*p != ':') return NULL;
+    if (*p != ':') break;
     p = n_json_ws(p + 1);
-    const char *ve = n_json_skip_value(p);
-    if (n_json_key_eq(ks, ke, key)) { if (endOut) *endOut = ve; return p; }
+    const char *vs = p, *ve = n_json_skip_value(p);
+    if (n_jmem_n == n_jmem_cap) {
+      int nc = n_jmem_cap ? n_jmem_cap * 2 : 16;
+      n_jmem = (NJsonMem *)realloc(n_jmem, (size_t)nc * sizeof(NJsonMem));
+      if (!n_jmem) n_fail("out of memory");
+      n_jmem_cap = nc;
+    }
+    n_jmem[n_jmem_n].ks = ks; n_jmem[n_jmem_n].ke = ke;
+    n_jmem[n_jmem_n].vs = vs; n_jmem[n_jmem_n].ve = ve;
+    n_jmem_n++;
     p = n_json_ws(ve);
     if (*p == ',') { p++; continue; }
-    return NULL;
+    break;
   }
-  return NULL;
+  int cap = 16;
+  while (cap < n_jmem_n * 2) cap <<= 1;
+  if (cap > n_jslot_cap) {
+    free(n_jslots);
+    n_jslots = (int *)malloc((size_t)cap * sizeof(int));
+    if (!n_jslots) n_fail("out of memory");
+    n_jslot_cap = cap;
+  }
+  memset(n_jslots, 0, (size_t)n_jslot_cap * sizeof(int));
+  unsigned mask = (unsigned)n_jslot_cap - 1;
+  for (int i = 0; i < n_jmem_n; i++) {
+    uint64_t h = n_jhash(n_jmem[i].ks + 1, (size_t)(n_jmem[i].ke - n_jmem[i].ks - 2));
+    unsigned s = (unsigned)h & mask;
+    while (n_jslots[s]) s = (s + 1) & mask;
+    n_jslots[s] = i + 1;
+  }
+}
+static const char *n_json_member(NStr *text, NStr *key, const char **endOut) {
+  if (n_jtext != text) n_json_cache_build(text);
+  if (n_jmem_n == 0) return NULL;
+  const char *k = key ? key->data : "";
+  size_t kl = key ? (size_t)key->len : 0;
+  unsigned mask = (unsigned)n_jslot_cap - 1;
+  unsigned s = (unsigned)n_jhash(k, kl) & mask;
+  for (;;) {
+    int idx = n_jslots[s];
+    if (!idx) return NULL;
+    const NJsonMem *m = &n_jmem[idx - 1];
+    if (n_jmem_eq(m, key)) { if (endOut) *endOut = m->ve; return m->vs; }
+    s = (s + 1) & mask;
+  }
 }
 static bool n_json_has(NStr *text, NStr *key) { return n_json_member(text, key, NULL) != NULL; }
 static NStr *n_json_get_str(NStr *text, NStr *key) {
@@ -3137,9 +3287,7 @@ static double n_json_get_f64(NStr *text, NStr *key) {
   const char *end = NULL;
   const char *v = n_json_member(text, key, &end);
   if (!v) return 0.0;
-  char tmp[64]; size_t n = (size_t)(end - v); if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
-  memcpy(tmp, v, n); tmp[n] = 0;
-  return strtod(tmp, NULL);
+  return n_f64_slice(v, end);
 }
 static bool n_json_get_bool(NStr *text, NStr *key) {
   const char *end = NULL;
@@ -3148,54 +3296,68 @@ static bool n_json_get_bool(NStr *text, NStr *key) {
 }
 static NList *n_json_keys(NStr *text) {
   NList *out = n_list_new(N_LIST_STR);
-  const char *p = n_json_ws(text ? text->data : "");
-  const char *end = (text ? text->data + text->len : p);
-  if (*p != '{') return out;
-  p = n_json_ws(p + 1);
-  if (*p == '}') return out;
-  while (p < end) {
-    p = n_json_ws(p);
-    if (*p != '"') break;
-    const char *ks = p, *ke = n_json_skip_value(p);
-    NStr *k = n_json_decode_string(ks, ke);
+  if (n_jtext != text) n_json_cache_build(text);
+  for (int i = 0; i < n_jmem_n; i++) {
+    NStr *k = n_json_decode_string(n_jmem[i].ks, n_jmem[i].ke);
     n_list_push_p(out, (void *)k);
-    p = n_json_ws(ke);
-    if (*p != ':') break;
-    p = n_json_ws(p + 1);
-    p = n_json_skip_value(p);
-    p = n_json_ws(p);
-    if (*p == ',') { p++; continue; }
-    break;
   }
   return out;
 }
 
-/* ---- regex (POSIX extended regular expressions) ---- */
+/* ---- regex (POSIX extended regular expressions, compiled patterns cached) ---- */
+#define N_REGEX_CACHE 16
+static struct { char *pat; regex_t re; } n_regex_cache[N_REGEX_CACHE];
+static int n_regex_n = 0, n_regex_next = 0;
+static regex_t *n_regex_get(NStr *pat) {
+  const char *p = n_cstr(pat);
+  for (int i = 0; i < n_regex_n; i++) {
+    if (strcmp(n_regex_cache[i].pat, p) == 0) return &n_regex_cache[i].re;
+  }
+  size_t n = strlen(p);
+  char *copy = (char *)malloc(n + 1);
+  if (!copy) n_fail("out of memory");
+  memcpy(copy, p, n + 1);
+  regex_t tmp;
+  if (regcomp(&tmp, copy, REG_EXTENDED) != 0) { free(copy); n_fail("invalid regular expression"); }
+  int slot;
+  if (n_regex_n < N_REGEX_CACHE) slot = n_regex_n++;
+  else {
+    slot = n_regex_next; n_regex_next = (n_regex_next + 1) % N_REGEX_CACHE;
+    regfree(&n_regex_cache[slot].re);
+    free(n_regex_cache[slot].pat);
+  }
+  n_regex_cache[slot].pat = copy;
+  n_regex_cache[slot].re = tmp;
+  return &n_regex_cache[slot].re;
+}
+static bool n_regex_literal(const char *p) {
+  for (; *p; p++) {
+    char c = *p;
+    if (c == '\\' || c == '.' || c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '[' || c == ']' || c == '(' || c == ')' || c == '|' || c == '{' || c == '}') return false;
+  }
+  return true;
+}
 static bool n_regex_is_match(NStr *pat, NStr *text) {
-  regex_t re;
-  if (regcomp(&re, n_cstr(pat), REG_EXTENDED) != 0) n_fail("invalid regular expression");
-  int rc = regexec(&re, n_cstr(text), 0, NULL, 0);
-  regfree(&re);
-  return rc == 0;
+  const char *p = n_cstr(pat);
+  if (n_regex_literal(p)) return strstr(n_cstr(text), p) != NULL;
+  regex_t *re = n_regex_get(pat);
+  return regexec(re, n_cstr(text), 0, NULL, 0) == 0;
 }
 static NStr *n_regex_find(NStr *pat, NStr *text) {
-  regex_t re;
-  if (regcomp(&re, n_cstr(pat), REG_EXTENDED) != 0) n_fail("invalid regular expression");
+  regex_t *re = n_regex_get(pat);
   regmatch_t m;
-  if (regexec(&re, n_cstr(text), 1, &m, 0) != 0 || m.rm_so < 0) { regfree(&re); return n_str_from_cstr(""); }
-  NStr *out = n_str_new(n_cstr(text) + m.rm_so, (int64_t)(m.rm_eo - m.rm_so));
-  regfree(&re);
-  return out;
+  const char *s = n_cstr(text);
+  if (regexec(re, s, 1, &m, 0) != 0 || m.rm_so < 0) return n_str_from_cstr("");
+  return n_str_new(s + m.rm_so, (int64_t)(m.rm_eo - m.rm_so));
 }
 static NStr *n_regex_replace(NStr *pat, NStr *text, NStr *rep) {
-  regex_t re;
-  if (regcomp(&re, n_cstr(pat), REG_EXTENDED) != 0) n_fail("invalid regular expression");
+  regex_t *re = n_regex_get(pat);
   const char *s = n_cstr(text);
   const char *p = s;
   NStrBuf b; n_sb_init(&b);
   for (;;) {
     regmatch_t m;
-    if (regexec(&re, p, 1, &m, 0) != 0 || m.rm_so < 0) break;
+    if (regexec(re, p, 1, &m, 0) != 0 || m.rm_so < 0) break;
     n_sb_putn(&b, p, (size_t)m.rm_so);
     n_sb_putn(&b, n_cstr(rep), (size_t)(rep ? rep->len : 0));
     if (m.rm_eo == m.rm_so) {
@@ -3205,7 +3367,6 @@ static NStr *n_regex_replace(NStr *pat, NStr *text, NStr *rep) {
     } else p += m.rm_eo;
   }
   n_sb_puts(&b, p);
-  regfree(&re);
   return n_sb_finish(&b);
 }
 
