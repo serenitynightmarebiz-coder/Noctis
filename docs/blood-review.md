@@ -152,18 +152,18 @@ untimed run, external wall clock around the whole process; values are min / medi
 
 | Task | Noctis C --opt 2 | Noctis C --opt 3 | Noctis LLVM | Blood --release | Blood --release --lto=thin |
 |---|---|---|---|---|---|
-| JSON filter, 3000 keys, 35,671 bytes | 374.28 / 384.14 | 311.3 / 330.04 | E160 (`std.fs.read`) | 3.27 / 3.75 | 3.09 / 3.49 |
-| Regex search, 2000 lines, compiled once vs per call | 33.94 / 37.85 | 33.18 / 34.8 | E160 (`std.regex.is_match`) | 3.77 / 3.91 | 3.36 / 3.79 |
-| Float parser, 2,000,000 parses | 164.53 / 177.49 | 166.62 / 184.67 | E160 (`float`) | 22.22 / 23.1 | 22.36 / 22.95 |
+| JSON filter, 3000 keys, 35,671 bytes | 2.38 / 2.77 | 2.42 / 2.83 | E160 (`std.fs.read`) | 3.27 / 3.75 | 3.09 / 3.49 |
+| Regex search, 2000 lines, same pattern each call | 2.04 / 2.21 | 1.97 / 2.21 | E160 (`std.regex.is_match`) | 3.77 / 3.91 | 3.36 / 3.79 |
+| Float parser, 2,000,000 parses | 13 / 14 | 13 / 13 | E160 (`float`) | 22.22 / 23.1 | 22.36 / 22.95 |
 
-Losses and why (also in `docs/limits.md`):
-- JSON: Noctis has no DOM parser. `std.json.keys` then `std.json.get_i64` per key rescans the
-  text from the start each time, so 3000 keys cost about 4.5 million key steps. Blood parses
-  once into `std.json.Doc` and walks fields. Ratio: 114.5x best / 102.4x median.
-- Regex: Noctis `std.regex.is_match(pat, text)` calls POSIX `regcomp` and `regfree` on every
-  call; there is no compiled-pattern value. Blood compiles `regex.Matcher` once. Ratio:
-  9.0x best / 9.7x median.
-- Float: Noctis `float(str)` calls libc `strtod` on each string; Blood uses
-  `std.num.parse_f64_bytes`, a fast decimal parser. Ratio: 7.4x best / 7.7x median.
+After the 2027-01-02 changes (C backend), measured again on the same machine, Noctis C is
+faster than Blood on all three tasks: JSON 0.73x best / 0.74x median, regex 0.54x / 0.57x,
+float 0.59x / 0.61x.
+- JSON: `std.json` now builds a one-pass cache of the top-level object (key and value slices
+  plus a hash table) when the text changes, so repeated `keys()` / `get_i64()` calls do not
+  rescan the text. `std.json.Doc` still does not exist as a user-visible tree type.
+- Regex: compiled POSIX patterns are cached (16 slots, oldest replaced), and literal
+  patterns use `strstr`. There is still no compiled-pattern value in the language.
+- Float: exact fast decimal parser with `strtod` only as a fallback for hard input.
 - The LLVM backend cannot build any of the three tasks yet: `std.fs.read`,
   `std.regex.is_match`, and `float` report E160 and fall back to C.

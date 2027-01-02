@@ -99,12 +99,13 @@ dates, SQLite, logging, paths, game helpers (Vec2/Vec3, input, audio, window, UI
   25.81 / 27.86 ms.
 - Ported Blood task comparison (Blood 0.0.30; sources in `benchmarks/src/ported/`):
 
-  | Task | Noctis C -O2 | Blood --release | Noctis / Blood (min / median) | Why Noctis loses |
+  | Task | Noctis C -O2 | Blood --release | Noctis / Blood (min / median) | Notes |
   |---|---|---|---|---|
-  | JSON filter, 3000 keys | 374.28 / 384.14 ms | 3.27 / 3.75 ms | 114.5x / 102.4x | No DOM parser: `keys()` + `get_i64()` rescans the text for every key (about 4.5M key steps) |
-  | Regex search, 2000 lines | 33.94 / 37.85 ms | 3.77 / 3.91 ms | 9.0x / 9.7x | `std.regex.is_match` calls `regcomp`/`regfree` every call; no compiled pattern |
-  | Float parser, 2,000,000 parses | 164.53 / 177.49 ms | 22.22 / 23.10 ms | 7.4x / 7.7x | `float(str)` calls libc `strtod`; Blood uses its fast decimal parser |
+  | JSON filter, 3000 keys | 2.38 / 2.77 ms (was 374.28 / 384.14) | 3.27 / 3.75 ms | 0.73x / 0.74x | One-pass cache of the top-level object with a hash index, rebuilt when the text changes |
+  | Regex search, 2000 lines | 2.04 / 2.21 ms (was 33.94 / 37.85) | 3.77 / 3.91 ms | 0.54x / 0.57x | Compiled patterns cached (16 slots); literal patterns use `strstr` |
+  | Float parser, 2,000,000 parses | 13 / 14 ms (was 164.53 / 177.49) | 22.22 / 23.10 ms | 0.59x / 0.61x | Exact fast decimal parser (Clinger path, `strtod` fallback for hard input) |
 
+  Noctis C is faster than Blood on all three tasks on this machine (2027-01-02 run).
   The LLVM backend cannot build these three tasks yet (E160: `std.fs.read`,
   `std.regex.is_match`, `float`). Rust is absent (no rustc). No three-mode numbers
   yet, because only the builtin memory mode exists. Full details: `docs/blood-review.md`,

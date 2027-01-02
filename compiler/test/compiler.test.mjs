@@ -594,3 +594,32 @@ test("run caches the built binary by source, flags, and compiler version", () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("float() parses exactly and keeps strtod behaviour for hard input", () => {
+  const dir = tmp();
+  try {
+    const p = write(dir, "f.noct", `main {
+    print(float("0.1"))
+    print(" ")
+    print(int(float("9007199254740993")))
+    print(" ")
+    print(float("1e309") > 1e308)
+    print(" ")
+    print(float("-0.0") == 0.0)
+    print(" ")
+    print(int(float("123.4567") * 1000000.0))
+    print(" ")
+    let sum = 0.0
+    for i in 0..2000000 {
+        sum += float("123.4567")
+    }
+    print(int(sum))
+}
+`);
+    const r = cli(["run", p, "--target", "c", "--opt", "3"], { cwd: dir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "0.1\n \n9007199254740992\n \ntrue\n \ntrue\n \n123456700\n \n246913399");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
