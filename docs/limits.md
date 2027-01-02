@@ -42,7 +42,8 @@ floor, ceil, sin, cos, pow, abs, min, max), `std.json` (encode, build an
 object/array string, `has`, `keys`, `get_str`/`get_raw`/`get_i64`/`get_f64`/`get_bool`
 on a flat top-level object, cached index), `std.regex` (`is_match`/`find`/`replace`, POSIX
 extended regex, compiled patterns cached), `std.date` (UTC `now_ms`, `format`, `parse`),
-`std.path` (`join`, `dirname`, `basename`, `ext`), `std.log` (`info`/`warn`/`error` to stderr),
+`std.path` (`join`, `dirname`, `basename`, `ext`), `std.str` (`split`, `trim`, `upper`, `lower`,
+`contains`, `starts_with`, `ends_with`, `replace`), `std.log` (`info`/`warn`/`error` to stderr),
 `std.http` (`get`/`post`), `std.mem.live_bytes`/`live_objects`.
 
 Not built in: maps, a JSON DOM/parse tree or nested member lookup, a compiled

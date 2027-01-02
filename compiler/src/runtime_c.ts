@@ -681,6 +681,76 @@ static NStr *n_path_ext(NStr *p) {
   return n_str_new(s + dot, (int64_t)(n - dot));
 }
 
+/* ---- text helpers ---- */
+static NList *n_str_split(NStr *text, NStr *sep) {
+  NList *out = n_list_new(N_LIST_STR);
+  const char *s = n_cstr(text);
+  size_t n = text ? (size_t)text->len : 0;
+  const char *d = n_cstr(sep);
+  size_t dl = sep ? (size_t)sep->len : 0;
+  if (dl == 0) { n_list_push_p(out, (void *)n_str_new(s, (int64_t)n)); return out; }
+  size_t start = 0;
+  while (start <= n) {
+    const char *hit = strstr(s + start, d);
+    if (!hit) break;
+    size_t at = (size_t)(hit - s);
+    n_list_push_p(out, (void *)n_str_new(s + start, (int64_t)(at - start)));
+    start = at + dl;
+  }
+  n_list_push_p(out, (void *)n_str_new(s + start, (int64_t)(n - start)));
+  return out;
+}
+static NStr *n_str_trim(NStr *text) {
+  const char *s = n_cstr(text);
+  size_t a = 0, b = text ? (size_t)text->len : 0;
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
+  return n_str_new(s + a, (int64_t)(b - a));
+}
+static NStr *n_str_case(NStr *text, bool up) {
+  size_t n = text ? (size_t)text->len : 0;
+  NStrBuf out; n_sb_init(&out);
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)n_cstr(text)[i];
+    n_sb_putc(&out, (char)(up ? toupper(c) : tolower(c)));
+  }
+  return n_sb_finish(&out);
+}
+static NStr *n_str_upper(NStr *text) { return n_str_case(text, true); }
+static NStr *n_str_lower(NStr *text) { return n_str_case(text, false); }
+static bool n_str_contains(NStr *text, NStr *sub) {
+  return strstr(n_cstr(text), n_cstr(sub)) != NULL;
+}
+static bool n_str_starts_with(NStr *text, NStr *pre) {
+  size_t n = text ? (size_t)text->len : 0, k = pre ? (size_t)pre->len : 0;
+  return n >= k && memcmp(n_cstr(text), n_cstr(pre), k) == 0;
+}
+static bool n_str_ends_with(NStr *text, NStr *suf) {
+  size_t n = text ? (size_t)text->len : 0, k = suf ? (size_t)suf->len : 0;
+  return n >= k && memcmp(n_cstr(text) + (n - k), n_cstr(suf), k) == 0;
+}
+static NStr *n_str_replace(NStr *text, NStr *from, NStr *to) {
+  const char *s = n_cstr(text);
+  size_t n = text ? (size_t)text->len : 0;
+  const char *f = n_cstr(from);
+  size_t fl = from ? (size_t)from->len : 0;
+  const char *t = n_cstr(to);
+  size_t tl = to ? (size_t)to->len : 0;
+  NStrBuf out; n_sb_init(&out);
+  if (fl == 0) { n_sb_putn(&out, s, n); return n_sb_finish(&out); }
+  size_t pos = 0;
+  while (pos < n) {
+    const char *hit = strstr(s + pos, f);
+    if (!hit) break;
+    size_t at = (size_t)(hit - s);
+    n_sb_putn(&out, s + pos, at - pos);
+    n_sb_putn(&out, t, tl);
+    pos = at + fl;
+  }
+  n_sb_putn(&out, s + pos, n - pos);
+  return n_sb_finish(&out);
+}
+
 /* ---- logging (stderr) ---- */
 static void n_log_line(const char *level, NStr *msg) {
   time_t secs = time(NULL);

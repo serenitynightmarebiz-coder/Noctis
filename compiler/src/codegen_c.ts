@@ -1534,6 +1534,14 @@ class CGen {
       case "std.path.dirname": return `n_path_dirname(${this.coerce(args[0]!, "str")})`;
       case "std.path.basename": return `n_path_basename(${this.coerce(args[0]!, "str")})`;
       case "std.path.ext": return `n_path_ext(${this.coerce(args[0]!, "str")})`;
+      case "std.str.split": return `n_str_split(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.str.trim": return `n_str_trim(${this.coerce(args[0]!, "str")})`;
+      case "std.str.upper": return `n_str_upper(${this.coerce(args[0]!, "str")})`;
+      case "std.str.lower": return `n_str_lower(${this.coerce(args[0]!, "str")})`;
+      case "std.str.contains": return `n_str_contains(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.str.starts_with": return `n_str_starts_with(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.str.ends_with": return `n_str_ends_with(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.str.replace": return `n_str_replace(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")}, ${this.coerce(args[2]!, "str")})`;
       case "std.log.info": return `n_log_info(${this.coerce(args[0]!, "str")})`;
       case "std.log.warn": return `n_log_warn(${this.coerce(args[0]!, "str")})`;
       case "std.log.error": return `n_log_error(${this.coerce(args[0]!, "str")})`;

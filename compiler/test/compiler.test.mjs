@@ -655,3 +655,24 @@ test("std.date, std.path and std.log work on the C backend", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("std.str helpers split, trim, case, search and replace", () => {
+  const dir = tmp();
+  try {
+    const p = write(dir, "strx.noct", `main {
+    let parts = std.str.split("a,b,,c", ",")
+    print(len(parts), parts[0], parts[2], parts[3])
+    print(std.str.trim("  hi there \\n"))
+    print(std.str.upper("abcXYZ"), std.str.lower("ABCxyz"))
+    print(std.str.contains("hello world", "lo w"), std.str.starts_with("hello", "he"), std.str.ends_with("hello", "lo"))
+    print(std.str.replace("baaad", "a+", "x"))
+    print(std.str.split("abc", ""))
+}
+`);
+    const r = cli(["run", p, "--target", "c"], { cwd: dir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "4 a  c\nhi there\nABCXYZ abcxyz\ntrue true true\nbaaad\n[abc]");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

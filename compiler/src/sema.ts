@@ -169,6 +169,14 @@ const STD: Record<string, StdSpec> = {
   "std.path.dirname": { params: ["str"], ret: "str", needs: [] },
   "std.path.basename": { params: ["str"], ret: "str", needs: [] },
   "std.path.ext": { params: ["str"], ret: "str", needs: [] },
+  "std.str.split": { params: ["str", "str"], ret: "[str]", needs: [] },
+  "std.str.trim": { params: ["str"], ret: "str", needs: [] },
+  "std.str.upper": { params: ["str"], ret: "str", needs: [] },
+  "std.str.lower": { params: ["str"], ret: "str", needs: [] },
+  "std.str.contains": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.str.starts_with": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.str.ends_with": { params: ["str", "str"], ret: "bool", needs: [] },
+  "std.str.replace": { params: ["str", "str", "str"], ret: "str", needs: [] },
   "std.log.info": { params: ["str"], ret: "void", needs: ["Console"] },
   "std.log.warn": { params: ["str"], ret: "void", needs: ["Console"] },
   "std.log.error": { params: ["str"], ret: "void", needs: ["Console"] },
@@ -176,7 +184,7 @@ const STD: Record<string, StdSpec> = {
   "std.mem.live_objects": { params: [], ret: "i64", needs: [] },
 };
 
-const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log"]);
+const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log", "std.str"]);
 
 const BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input", "alloc", "free", "raw_alloc", "raw_free"];
 

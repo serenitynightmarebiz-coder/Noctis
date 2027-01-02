@@ -1,4 +1,4 @@
-# Learn Noctis
+# How to code in Noctis
 
 This course takes you from your first program to classes, the standard library, tests and C calls. Every chapter has a short example you can run. You need Node 20 or newer and gcc.
 
@@ -7,6 +7,22 @@ Run any example by saving it to a file that ends in `.noct`.
 ```sh
 node compiler/dist/noctis.mjs run hello.noct
 ```
+
+## What makes Noctis different
+
+Noctis looks like other languages at first. A few rules are its own, so read this page first.
+
+- **Two styles in one file.** A plain function has no `fn` and takes whatever types you pass. A strict function starts with `fn` and lists the powers it uses (`needs`) and the failures it can raise (`fails`). You mix both styles in the same file, and they can call each other.
+- **Braces, no semicolons.** Blocks sit inside `{ }`. A statement ends at the end of the line. Indentation is for people.
+- **Types are optional.** `let n = 7` works out the type. `let n: i64 = 7` fixes it. You can start plain and add types later.
+- **Effects are listed, not guessed.** `Console`, `FileSystem`, `Env`, `Clock`, `Random`, `Network` are powers. A strict function that prints must say `needs Console`. The compiler checks this, so a test can see what a function touches.
+- **Memory is handled for you.** Values live on a managed heap with a built-in collector that runs only between statements. You do not free memory by hand.
+- **Errors point to the fix.** Each error has a code such as `E001`, a line and a column. Many add a `help:` line. `noctis explain E001` explains the code, and `noctis fix` repairs simple mistakes for you.
+- **Editions keep old code working.** A file can pin `edition 0.1` or `edition 0.2`. `noctis migrate` reports the features a file uses and rewrites code for another edition, and it warns that a rewrite can change behavior.
+- **Tests live in the same file.** Write `test "name" { ... }` under your code. `noctis test` runs them and skips tests whose code did not change.
+- **Fast by default.** The compiler builds native binaries through C. A newer LLVM path exists for a subset of the language.
+
+Not in 0.1 yet: interfaces with default methods, generics, maps, a JSON tree type, and recoverable error values. The rest of this course uses only what works today.
 
 ## 1. Your first program
 
@@ -271,6 +287,22 @@ main {
 ```
 
 Dates are in UTC. `std.date.now_ms()` gives the current time in milliseconds. `std.log.info`, `std.log.warn` and `std.log.error` write a line with a time and a level to the error output.
+
+## 12b. Text helpers
+
+```noctis
+main {
+    let parts = std.str.split("a,b,c", ",")
+    print(len(parts), parts[0], parts[2])
+    print(std.str.trim("  hi  "))
+    print(std.str.upper("noctis"), std.str.lower("NOCTIS"))
+    print(std.str.contains("hello world", "lo w"))
+    print(std.str.starts_with("noctis", "noc"), std.str.ends_with("noctis", "tis"))
+    print(std.str.replace("banana", "a", "o"))
+}
+```
+
+`std.str.replace` replaces plain text, not a regex. Use `std.regex.replace` for patterns.
 
 ## 13. Regex
 

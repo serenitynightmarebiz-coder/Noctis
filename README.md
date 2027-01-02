@@ -143,6 +143,7 @@ Not built yet: interfaces with default methods, generics, maps, a JSON tree type
 - [`docs/roadmap.md`](docs/roadmap.md): working, partial and planned features.
 - [`docs/limits.md`](docs/limits.md): what does not work yet.
 - [`docs/blood-review.md`](docs/blood-review.md): what Blood does for speed, what Noctis copied, and measured comparisons.
+- [`docs/releases.md`](docs/releases.md): release notes and what is planned for 0.2.
 
 Inside the compiler, `noctis guide` prints a short standard-library and syntax guide, and `noctis explain <code>` explains every error code.
 
