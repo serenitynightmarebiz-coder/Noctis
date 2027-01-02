@@ -599,6 +599,101 @@ static void n_sb_putn(NStrBuf *b, const char *s, size_t n) {
 static void n_sb_puts(NStrBuf *b, const char *s) { n_sb_putn(b, s, strlen(s)); }
 static void n_sb_putc(NStrBuf *b, char c) { n_sb_putn(b, &c, 1); }
 static NStr *n_sb_finish(NStrBuf *b) { NStr *r = n_str_new(b->data, (int64_t)b->len); free(b->data); return r; }
+
+/* ---- dates (UTC) ---- */
+extern time_t timegm(struct tm *tm);
+static int64_t n_date_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static NStr *n_date_format(int64_t ms, NStr *fmt) {
+  const char *f = n_cstr(fmt);
+  NStrBuf fbuf; n_sb_init(&fbuf);
+  for (const char *p = f; *p; ) {
+    if (strncmp(p, "YYYY", 4) == 0) { n_sb_puts(&fbuf, "%Y"); p += 4; }
+    else if (strncmp(p, "MM", 2) == 0) { n_sb_puts(&fbuf, "%m"); p += 2; }
+    else if (strncmp(p, "DD", 2) == 0) { n_sb_puts(&fbuf, "%d"); p += 2; }
+    else if (strncmp(p, "HH", 2) == 0) { n_sb_puts(&fbuf, "%H"); p += 2; }
+    else if (strncmp(p, "mm", 2) == 0) { n_sb_puts(&fbuf, "%M"); p += 2; }
+    else if (strncmp(p, "SS", 2) == 0) { n_sb_puts(&fbuf, "%S"); p += 2; }
+    else { n_sb_putc(&fbuf, *p); p++; }
+  }
+  NStr *nf = n_sb_finish(&fbuf);
+  time_t secs = (time_t)(ms / 1000);
+  struct tm tmv;
+  gmtime_r(&secs, &tmv);
+  char buf[512];
+  size_t n = strftime(buf, sizeof(buf), n_cstr(nf), &tmv);
+  return n_str_new(buf, (int64_t)n);
+}
+static int64_t n_date_parse(NStr *text) {
+  int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+  int got = sscanf(n_cstr(text), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se);
+  if (got < 3) return 0;
+  struct tm tmv;
+  memset(&tmv, 0, sizeof tmv);
+  tmv.tm_year = y - 1900; tmv.tm_mon = mo - 1; tmv.tm_mday = d;
+  tmv.tm_hour = h; tmv.tm_min = mi; tmv.tm_sec = se;
+  return (int64_t)timegm(&tmv) * 1000;
+}
+
+/* ---- paths ---- */
+static NStr *n_path_join(NStr *a, NStr *b) {
+  const char *x = n_cstr(a), *y = n_cstr(b);
+  size_t xl = a ? (size_t)a->len : 0, yl = b ? (size_t)b->len : 0;
+  if (xl == 0) return n_str_new(y, (int64_t)yl);
+  if (yl == 0) return n_str_new(x, (int64_t)xl);
+  if (y[0] == '/') return n_str_new(y, (int64_t)yl);
+  while (xl > 1 && x[xl - 1] == '/') xl--;
+  NStrBuf out; n_sb_init(&out);
+  n_sb_putn(&out, x, xl);
+  if (x[xl - 1] != '/') n_sb_putc(&out, '/');
+  n_sb_putn(&out, y, yl);
+  return n_sb_finish(&out);
+}
+static NStr *n_path_dirname(NStr *p) {
+  const char *s = n_cstr(p);
+  size_t n = p ? (size_t)p->len : 0;
+  while (n > 1 && s[n - 1] == '/') n--;
+  size_t i = n;
+  while (i > 0 && s[i - 1] != '/') i--;
+  if (i == 0) return n_str_from_cstr(".");
+  while (i > 1 && s[i - 1] == '/') i--;
+  return n_str_new(s, (int64_t)i);
+}
+static NStr *n_path_basename(NStr *p) {
+  const char *s = n_cstr(p);
+  size_t n = p ? (size_t)p->len : 0;
+  while (n > 1 && s[n - 1] == '/') n--;
+  size_t i = n;
+  while (i > 0 && s[i - 1] != '/') i--;
+  return n_str_new(s + i, (int64_t)(n - i));
+}
+static NStr *n_path_ext(NStr *p) {
+  const char *s = n_cstr(p);
+  size_t n = p ? (size_t)p->len : 0;
+  size_t start = 0;
+  for (size_t k = 0; k < n; k++) if (s[k] == '/') start = k + 1;
+  size_t dot = n;
+  for (size_t k = n; k > start; k--) if (s[k - 1] == '.') { dot = k - 1; break; }
+  if (dot == n || dot == start) return n_str_from_cstr("");
+  return n_str_new(s + dot, (int64_t)(n - dot));
+}
+
+/* ---- logging (stderr) ---- */
+static void n_log_line(const char *level, NStr *msg) {
+  time_t secs = time(NULL);
+  struct tm tmv;
+  gmtime_r(&secs, &tmv);
+  char stamp[32];
+  strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tmv);
+  fprintf(stderr, "%s [%s] %s\n", stamp, level, n_cstr(msg));
+}
+static void n_log_info(NStr *msg) { n_log_line("INFO", msg); }
+static void n_log_warn(NStr *msg) { n_log_line("WARN", msg); }
+static void n_log_error(NStr *msg) { n_log_line("ERROR", msg); }
+
 static void n_sb_escape(NStrBuf *b, NStr *s) {
   n_sb_putc(b, '"');
   const unsigned char *p = (const unsigned char *)(s ? s->data : "");

@@ -1527,6 +1527,16 @@ class CGen {
       case "std.json.get_f64": return `n_json_get_f64(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
       case "std.json.get_bool": return `n_json_get_bool(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
       case "std.json.keys": return `n_json_keys(${this.coerce(args[0]!, "str")})`;
+      case "std.date.now_ms": return "n_date_now_ms()";
+      case "std.date.format": return `n_date_format(${this.coerce(args[0]!, "i64")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.date.parse": return `n_date_parse(${this.coerce(args[0]!, "str")})`;
+      case "std.path.join": return `n_path_join(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
+      case "std.path.dirname": return `n_path_dirname(${this.coerce(args[0]!, "str")})`;
+      case "std.path.basename": return `n_path_basename(${this.coerce(args[0]!, "str")})`;
+      case "std.path.ext": return `n_path_ext(${this.coerce(args[0]!, "str")})`;
+      case "std.log.info": return `n_log_info(${this.coerce(args[0]!, "str")})`;
+      case "std.log.warn": return `n_log_warn(${this.coerce(args[0]!, "str")})`;
+      case "std.log.error": return `n_log_error(${this.coerce(args[0]!, "str")})`;
       case "std.regex.is_match": return `n_regex_is_match(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
       case "std.regex.find": return `n_regex_find(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")})`;
       case "std.regex.replace": return `n_regex_replace(${this.coerce(args[0]!, "str")}, ${this.coerce(args[1]!, "str")}, ${this.coerce(args[2]!, "str")})`;

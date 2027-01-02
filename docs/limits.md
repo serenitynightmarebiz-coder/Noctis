@@ -40,12 +40,15 @@ Built in: printing, `input`, `len`, `int`, `float`, `str`, `assert`, `std.io`,
 `std.time.now_ms`, `std.time.sleep`, `std.random.next`, `std.math` (sqrt,
 floor, ceil, sin, cos, pow, abs, min, max), `std.json` (encode, build an
 object/array string, `has`, `keys`, `get_str`/`get_raw`/`get_i64`/`get_f64`/`get_bool`
-on a flat top-level object), `std.regex` (`is_match`/`find`/`replace`, POSIX
-extended regex), `std.http` (`get`/`post`), `std.mem.live_bytes`/`live_objects`.
+on a flat top-level object, cached index), `std.regex` (`is_match`/`find`/`replace`, POSIX
+extended regex, compiled patterns cached), `std.date` (UTC `now_ms`, `format`, `parse`),
+`std.path` (`join`, `dirname`, `basename`, `ext`), `std.log` (`info`/`warn`/`error` to stderr),
+`std.http` (`get`/`post`), `std.mem.live_bytes`/`live_objects`.
 
 Not built in: maps, a JSON DOM/parse tree or nested member lookup, a compiled
-regex handle (the pattern is compiled on every call), text indexing/splitting,
-dates, SQLite, logging, paths, game helpers (Vec2/Vec3, input, audio, window, UI).
+regex handle value in the language (the runtime caches patterns), text indexing/splitting,
+SQLite, game helpers (Vec2/Vec3, input, audio, window, UI). New `std.date`, `std.path`
+and `std.log` calls work on the C backend only; the LLVM path gives E160 for them.
 
 ## Interop and platforms
 

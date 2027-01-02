@@ -16,7 +16,8 @@ E097/E098 or is not checked yet. Operator and property signature errors use E150
 ## Two function styles
 
 - `fn name(a: T, ...) -> R needs E1, E2 fails F1 { ... }` is strict. Effect and failure lists are
-  required for `print`, `std.fs.*`, `std.cli.args`, `std.env.get`, `std.time.*`, `std.random.next`,
+  required for `print`, `std.fs.*`, `std.cli.args`, `std.env.get`, `std.time.*`, `std.date.now_ms`,
+  `std.log.*`, `std.random.next`,
   and `fail`. A missing effect is E040; a missing failure set is E041.
 - `name(a, b) { ... }` is plain. Parameters infer their types from call sites. Effects and
   failures are not checked on plain functions, and `main` is always lenient.

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Noctis: a crescent moon with a star">
+  <title>Noctis</title>
+  <defs>
+    <mask id="crescent">
+      <rect width="128" height="128" fill="#ffffff"/>
+      <circle cx="78" cy="46" r="38" fill="#000000"/>
+    </mask>
+  </defs>
+  <circle cx="56" cy="68" r="44" fill="#1b1f45" mask="url(#crescent)"/>
+  <path d="M103 26 L107 32 L113 36 L107 40 L103 46 L99 40 L93 36 L99 32 Z" fill="#1b1f45"/>
+</svg>

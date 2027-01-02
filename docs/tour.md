@@ -351,6 +351,11 @@ pt
 | `std.env.get(name) -> str` | `Env` | Environment variable |
 | `std.time.now_ms() -> i64` | `Clock` | Milliseconds |
 | `std.time.sleep(ms)` | `Clock` | Sleep |
+| `std.date.now_ms() -> i64` | `Clock` | Current time in milliseconds since 1970 |
+| `std.date.format(ms, "YYYY-MM-DD HH:mm:SS") -> str` | none | Format a time in UTC |
+| `std.date.parse("YYYY-MM-DD HH:MM:SS") -> i64` | none | Read a UTC time into milliseconds |
+| `std.path.join`, `dirname`, `basename`, `ext` | none | Work with paths as text |
+| `std.log.info`, `std.log.warn`, `std.log.error` | `Console` | Write a timed log line to the error output |
 | `std.random.next() -> i64` | `Random` | Pseudo random number |
 | `std.math.sqrt`, `floor`, `ceil`, `sin`, `cos`, `pow`, `abs` | none | Math helpers |
 | `len(x)`, `int(x)`, `float(x)`, `str(x)`, `assert(c, msg)` | none | Builtins |

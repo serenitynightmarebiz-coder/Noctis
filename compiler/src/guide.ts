@@ -190,6 +190,11 @@ Built in:
     std.env.get(name) -> str
     std.time.now_ms() -> i64
     std.time.sleep(ms)
+    std.date.now_ms() -> i64
+    std.date.format(ms, "YYYY-MM-DD HH:mm:SS") -> str
+    std.date.parse("2027-01-02 06:50:00") -> i64
+    std.path.join(a, b), dirname(p), basename(p), ext(p) -> str
+    std.log.info(text), std.log.warn(text), std.log.error(text)
     std.random.next() -> i64
     std.math.sqrt, floor, ceil, sin, cos, pow, abs, min, max
 

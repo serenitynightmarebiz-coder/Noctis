@@ -623,3 +623,35 @@ test("float() parses exactly and keeps strtod behaviour for hard input", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("std.date, std.path and std.log work on the C backend", () => {
+  const dir = tmp();
+  try {
+    const p = write(dir, "stdx.noct", `main {
+    print(std.date.format(0, "YYYY-MM-DD HH:mm:SS"))
+    print("|")
+    print(std.date.format(std.date.parse("2027-01-02 06:50:00"), "YYYY-MM-DD HH:mm:SS"))
+    print("|")
+    print(std.date.parse("2027-01-02 06:50:00"))
+    print("|")
+    print(std.path.join("a/b", "c.txt"))
+    print("|")
+    print(std.path.dirname("/a/b/c.txt"))
+    print("|")
+    print(std.path.basename("/a/b/c.txt"))
+    print("|")
+    print(std.path.ext("a/b/c.txt"))
+    print("|")
+    print(std.path.ext("README"))
+    print("|")
+    std.log.warn("careful")
+}
+`);
+    const r = cli(["run", p, "--target", "c"], { cwd: dir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "1970-01-01 00:00:00\n|\n2027-01-02 06:50:00\n|\n1798872600000\n|\na/b/c.txt\n|\n/a/b\n|\nc.txt\n|\n.txt\n|\n\n|");
+    assert.match(r.stderr, /\[WARN\] careful/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

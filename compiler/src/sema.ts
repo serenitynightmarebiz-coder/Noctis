@@ -162,11 +162,21 @@ const STD: Record<string, StdSpec> = {
   "std.regex.replace": { params: ["str", "str", "str"], ret: "str", needs: [] },
   "std.http.get": { params: ["str"], ret: "str", needs: ["Network"] },
   "std.http.post": { params: ["str", "str"], ret: "str", needs: ["Network"] },
+  "std.date.now_ms": { params: [], ret: "i64", needs: ["Clock"] },
+  "std.date.format": { params: ["i64", "str"], ret: "str", needs: [] },
+  "std.date.parse": { params: ["str"], ret: "i64", needs: [] },
+  "std.path.join": { params: ["str", "str"], ret: "str", needs: [] },
+  "std.path.dirname": { params: ["str"], ret: "str", needs: [] },
+  "std.path.basename": { params: ["str"], ret: "str", needs: [] },
+  "std.path.ext": { params: ["str"], ret: "str", needs: [] },
+  "std.log.info": { params: ["str"], ret: "void", needs: ["Console"] },
+  "std.log.warn": { params: ["str"], ret: "void", needs: ["Console"] },
+  "std.log.error": { params: ["str"], ret: "void", needs: ["Console"] },
   "std.mem.live_bytes": { params: [], ret: "i64", needs: [] },
   "std.mem.live_objects": { params: [], ret: "i64", needs: [] },
 };
 
-const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem"]);
+const NAMESPACES = new Set(["std", "std.io", "std.fs", "std.cli", "std.env", "std.time", "std.random", "std.math", "std.json", "std.regex", "std.http", "std.mem", "std.date", "std.path", "std.log"]);
 
 const BUILTIN_NAMES = ["print", "println", "len", "str", "int", "float", "assert", "input", "alloc", "free", "raw_alloc", "raw_free"];
 
