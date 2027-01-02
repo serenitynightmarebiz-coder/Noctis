@@ -4,13 +4,13 @@ permissions:
   contents: write
 jobs:
   apply:
-    if: github.event.head_commit.message == 'tmp apply docs patch'
+    if: github.event.head_commit.message == 'tmp apply docs patch v2'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Fetch and apply patch
         run: |
-          curl -fsSL -o /tmp/p.patch https://tmpfiles.org/dl/weeqfyluLjF4/noctis-readme-learn-std.patch
+          curl -fsSL -o /tmp/p.patch https://filebin.net/bf1noctis1234/p.patch
           echo "e8f0249922555d59c744cb971d28e16a147ce8550055931b57b1550597d4e195  /tmp/p.patch" | sha256sum -c -
           git apply /tmp/p.patch
           rm -rf .noctis-patch
